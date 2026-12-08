@@ -26,7 +26,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ============================================================================
 find_package(CUDAToolkit 13 REQUIRED)
 add_executable(pyro)
-target_sources(pyro PRIVATE main.cpp)
+target_sources(pyro PRIVATE
+        main.cu
+        grid/grid.cuh
+        grid/field.cuh
+        grid/field.cu)
 target_link_libraries(pyro PRIVATE CUDA::cudart)
 
 if (WIN32)
