@@ -2,9 +2,7 @@
 # Project
 # ============================================================================
 cmake_minimum_required(VERSION 4.5)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS VERSION)
-file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/VERSION" pyro_version LIMIT_COUNT 1)
-project(PYRO VERSION "${pyro_version}" LANGUAGES CXX CUDA)
+project(PYRO VERSION 1.0.0 LANGUAGES CXX CUDA)
 
 # ============================================================================
 # Project Configuration
@@ -28,9 +26,10 @@ find_package(CUDAToolkit 13 REQUIRED)
 add_executable(pyro)
 target_sources(pyro PRIVATE
         main.cu
+        core/memory.cuh
+        core/memory.cu
         grid/grid.cuh
-        grid/field.cuh
-        grid/field.cu)
+        grid/field.cuh)
 target_link_libraries(pyro PRIVATE CUDA::cudart)
 
 if (WIN32)

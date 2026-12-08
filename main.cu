@@ -1,4 +1,6 @@
+#include "core/memory.cuh"
 #include "grid/field.cuh"
+#include <cstddef>
 #include <cstdio>
 #include <cuda/stream>
 #include <stdexcept>
@@ -33,41 +35,43 @@ namespace {
         return true;
     }
 
-    template <typename Format, pyro::Location site, typename Access>
-    __global__ void initialize_field(pyro::FieldView<Format, site, Access> dst) {
+    template <typename Field>
+    __global__ void initialize_field(typename Field::Memory::Address dst, pyro::Grid grid, pyro::StorageBox box) {
         int3 index;
-        if (!thread_index(dst.box, index)) return;
-        const auto p      = dst.grid.template index_to_world<site>(index);
+        if (!thread_index(box, index)) return;
+        const auto p      = grid.index_to_world<Field::location>(index);
         const float value = p.x + 2.f * p.y + 4.f * p.z;
-        if constexpr (std::is_same_v<typename Format::Value, float>) pyro::store(dst, index, value);
-        else pyro::store(dst, index, float4{p.x, p.y, p.z, value});
+        if constexpr (std::is_same_v<typename Field::Value, float>) Field::Memory::store(dst, box.local_index(index), box.extent, value);
+        else Field::Memory::store(dst, box.local_index(index), box.extent, float4{p.x, p.y, p.z, value});
     }
 
-    template <typename SourceView, typename Format, pyro::Location site, typename Access>
-    __global__ void resample_field(SourceView src, pyro::FieldView<Format, site, Access> dst) {
+    template <typename Src, typename Dst, typename Address>
+    __global__ void resample_field(Address src, pyro::Grid src_grid, pyro::StorageBox src_box,
+                                   typename Dst::Memory::Address dst, pyro::Grid dst_grid, pyro::StorageBox dst_box) {
         int3 index;
-        if (!thread_index(dst.box, index)) return;
-        const auto p = dst.grid.template index_to_world<site>(index);
-        pyro::store(dst, index, pyro::sample_clamped(src, p));
+        if (!thread_index(dst_box, index)) return;
+        const auto p = dst_grid.index_to_world<Dst::location>(index);
+        Dst::Memory::store(dst, dst_box.local_index(index), dst_box.extent, Src::sample_clamped(src, src_grid, src_box, p));
     }
 
-    template <pyro::Location site, typename SrcFormat, typename SrcAccess, typename DstFormat, typename DstAccess>
-    __global__ void convert_field(pyro::FieldView<SrcFormat, site, SrcAccess> src, pyro::FieldView<DstFormat, site, DstAccess> dst) {
+    template <typename Src, typename Dst, typename Address>
+        requires (Src::location == Dst::location)
+    __global__ void convert_field(Address src, pyro::StorageBox src_box, typename Dst::Memory::Address dst, pyro::StorageBox dst_box) {
         int3 index;
-        if (!thread_index(dst.box, index)) return;
-        pyro::store(dst, index, pyro::load(src, index));
+        if (!thread_index(dst_box, index)) return;
+        Dst::Memory::store(dst, dst_box.local_index(index), dst_box.extent, Src::Memory::load(src, src_box.local_index(index), src_box.extent));
     }
 
     __device__ void print_value(const char* label, float v) { printf("  %s=%g", label, v); }
     __device__ void print_value(const char* label, float4 v) { printf("  %s=(%g,%g,%g,%g)", label, v.x, v.y, v.z, v.w); }
 
-    template <typename View>
-    __global__ void print_samples(View src, int3 index, float3 position, float3 outside) {
-        print_value("load", pyro::load(src, index));
-        print_value("nearest", pyro::sample_clamped<pyro::Filter::Nearest>(src, position));
-        print_value("software trilinear", pyro::sample_clamped<pyro::Filter::Trilinear>(src, position));
-        if constexpr (requires { pyro::sample_texture_trilinear_clamped(src, position); }) print_value("texture trilinear", pyro::sample_texture_trilinear_clamped(src, position));
-        print_value("clamped at storage x-min", pyro::sample_clamped(src, outside));
+    template <typename Field, typename Address, typename... Texture>
+    __global__ void print_samples(Address src, pyro::Grid grid, pyro::StorageBox box, float3 position, float3 outside, Texture... texture) {
+        print_value("load", Field::Memory::load(src, int3{}, box.extent));
+        print_value("nearest", Field::template sample_clamped<pyro::Filter::Nearest>(src, grid, box, position));
+        print_value("software trilinear", Field::sample_clamped(src, grid, box, position));
+        if constexpr (sizeof...(Texture) == 1) print_value("texture trilinear", Field::sample_texture_trilinear_clamped(texture..., grid, box, position));
+        print_value("clamped at storage x-min", Field::sample_clamped(src, grid, box, outside));
         printf("\n");
     }
 
@@ -83,19 +87,21 @@ namespace {
         const auto outside = field.grid.template index_to_world<site>({index.x - 1, index.y, index.z});
         std::printf("%s\n  logical=(%d,%d,%d) storage=(%d,%d,%d) first=(%d,%d,%d) payload=%zu bytes\n", name, n.x, n.y, n.z, box.extent.x, box.extent.y, box.extent.z, index.x, index.y, index.z, box.size() * sizeof(typename Format::Element));
         std::printf("  load index=(%d,%d,%d)  sample world=(%g,%g,%g)\n", index.x, index.y, index.z, p.x, p.y, p.z);
-        print_samples<<<1, 1, 0, stream.get()>>>(field.read_view(), index, p, outside);
+        using Field = pyro::Field<Format, site, Storage>;
+        if constexpr (std::is_same_v<Storage<Format>, pyro::Array<Format>>) print_samples<Field><<<1, 1, 0, stream.get()>>>(field.storage.surface, field.grid, box, p, outside, field.storage.texture);
+        else print_samples<Field><<<1, 1, 0, stream.get()>>>(field.storage.buffer.data(), field.grid, box, p, outside);
         check_launch("print_samples");
         stream.sync();
     }
 
-    template <typename Access>
-    __global__ void write_velocity_smoke(pyro::FieldView<pyro::FP16x4, pyro::Location::Cell, Access> dst) {
+    template <typename Memory>
+    __global__ void write_velocity_smoke(typename Memory::Address dst, pyro::Grid grid, pyro::StorageBox box) {
         int3 index;
-        if (!thread_index(dst.box, index)) return;
-        const auto p = dst.grid.template index_to_world<pyro::Location::Cell>(index);
+        if (!thread_index(box, index)) return;
+        const auto p = grid.index_to_world<pyro::Location::Cell>(index);
         const float3 velocity{-p.y, p.x, 0.f};
-        const float smoke = (index.x + .5f) / dst.grid.resolution.x;
-        pyro::store(dst, index, float4{velocity.x, velocity.y, velocity.z, smoke});
+        const float smoke = (index.x + .5f) / grid.resolution.x;
+        Memory::store(dst, box.local_index(index), box.extent, float4{velocity.x, velocity.y, velocity.z, smoke});
     }
 }
 
@@ -107,12 +113,12 @@ int main() {
     const dim3 threads{block_side, block_side, block_side};
 
     pyro::Field<pyro::FP16x4, pyro::Location::Cell, pyro::Array> velocity_smoke(grid);
-    write_velocity_smoke<<<blocks_for(velocity_smoke.box.extent), threads, 0, stream.get()>>>(velocity_smoke.write_view());
+    write_velocity_smoke<pyro::Array<pyro::FP16x4>><<<blocks_for(velocity_smoke.box.extent), threads, 0, stream.get()>>>(velocity_smoke.storage.surface, grid, velocity_smoke.box);
     check_launch("write_velocity_smoke (array)");
     show_field("Cell FP16x4 array: (velocity.x, velocity.y, velocity.z, smoke)", velocity_smoke, stream);
 
     pyro::Field<pyro::FP16x4, pyro::Location::Cell, pyro::Linear> linear_velocity_smoke(grid, stream, pool);
-    write_velocity_smoke<<<blocks_for(linear_velocity_smoke.box.extent), threads, 0, stream.get()>>>(linear_velocity_smoke.write_view());
+    write_velocity_smoke<pyro::Linear<pyro::FP16x4>><<<blocks_for(linear_velocity_smoke.box.extent), threads, 0, stream.get()>>>(linear_velocity_smoke.storage.buffer.data(), grid, linear_velocity_smoke.box);
     check_launch("write_velocity_smoke (linear)");
     show_field("Same cell values and sample position / FP16x4 linear", linear_velocity_smoke, stream);
 
@@ -127,8 +133,8 @@ int main() {
     show_location<pyro::Location::EdgeY>("EdgeY", grid, index);
     show_location<pyro::Location::EdgeZ>("EdgeZ", grid, index);
 
-    const auto initialize_and_show = [&](const char* name, auto& field) {
-        initialize_field<<<blocks_for(field.box.extent), threads, 0, stream.get()>>>(field.write_view());
+    const auto initialize_and_show = [&]<typename Field>(const char* name, Field& field, typename Field::Memory::Address dst) {
+        initialize_field<Field><<<blocks_for(field.box.extent), threads, 0, stream.get()>>>(dst, field.grid, field.box);
         check_launch("initialize_field");
         show_field(name, field, stream);
     };
@@ -137,36 +143,41 @@ int main() {
     pyro::Field<pyro::FP16, pyro::Location::FaceX, pyro::Linear> face_x(grid, stream, pool);
     pyro::Field<pyro::FP16, pyro::Location::FaceY, pyro::Linear> face_y(grid, stream, pool);
     pyro::Field<pyro::FP16, pyro::Location::FaceZ, pyro::Linear> face_z(grid, stream, pool);
-    initialize_and_show("Cell scalar / FP32 linear", cell_scalar);
-    initialize_and_show("FaceX scalar / FP16 linear", face_x);
-    initialize_and_show("FaceY scalar / FP16 linear", face_y);
-    initialize_and_show("FaceZ scalar / FP16 linear", face_z);
+    initialize_and_show("Cell scalar / FP32 linear", cell_scalar, cell_scalar.storage.buffer.data());
+    initialize_and_show("FaceX scalar / FP16 linear", face_x, face_x.storage.buffer.data());
+    initialize_and_show("FaceY scalar / FP16 linear", face_y, face_y.storage.buffer.data());
+    initialize_and_show("FaceZ scalar / FP16 linear", face_z, face_z.storage.buffer.data());
 
     const auto n = grid.resolution;
     const pyro::StorageBox ghost_box{{-1, -1, -1}, {n.x + 2, n.y + 2, n.z + 2}};
     pyro::Field<pyro::FP16, pyro::Location::Cell, pyro::Array> ghost_array(grid, ghost_box);
     pyro::Field<pyro::FP32x4, pyro::Location::Cell, pyro::Linear> cell_channels(grid, stream, pool);
-    initialize_and_show("Cell scalar / FP16 array with one ghost layer", ghost_array);
+    initialize_and_show("Cell scalar / FP16 array with one ghost layer", ghost_array, ghost_array.storage.surface);
     const auto local = ghost_box.local_index({0, 0, 0});
-    std::printf("  Ghost box: grid (0,0,0) -> local (%d,%d,%d), linear index %zu\n", local.x, local.y, local.z, ghost_box.linear_index({0, 0, 0}));
-    initialize_and_show("Cell channels / FP32x4 linear", cell_channels);
+    const auto offset = (static_cast<std::size_t>(local.z) * ghost_box.extent.y + local.y) * ghost_box.extent.x + local.x;
+    std::printf("  Ghost box: grid (0,0,0) -> local (%d,%d,%d), packed linear offset (elements)=%zu\n", local.x, local.y, local.z, offset);
+    initialize_and_show("Cell channels / FP32x4 linear", cell_channels, cell_channels.storage.buffer.data());
 
     const pyro::StorageBox compact_vertices{{0, 0, 0}, n};
     pyro::Field<pyro::FP32, pyro::Location::Vertex, pyro::Array> vertex_scalar(grid, compact_vertices);
-    initialize_and_show("Vertex scalar / FP32 array with compact vertex storage", vertex_scalar);
+    initialize_and_show("Vertex scalar / FP32 array with compact vertex storage", vertex_scalar, vertex_scalar.storage.surface);
 
     pyro::Field<pyro::FP32, pyro::Location::Cell, pyro::Linear> ghost_linear(grid, ghost_box, stream, pool);
     pyro::Field<pyro::FP16x4, pyro::Location::Vertex, pyro::Linear> vertex_velocity_smoke(grid, stream, pool);
-    initialize_and_show("Cell scalar / FP32 linear with one ghost layer", ghost_linear);
-    resample_field<<<blocks_for(vertex_velocity_smoke.box.extent), threads, 0, stream.get()>>>(velocity_smoke.read_view(), vertex_velocity_smoke.write_view());
+    initialize_and_show("Cell scalar / FP32 linear with one ghost layer", ghost_linear, ghost_linear.storage.buffer.data());
+    resample_field<decltype(velocity_smoke), decltype(vertex_velocity_smoke)><<<blocks_for(vertex_velocity_smoke.box.extent), threads, 0, stream.get()>>>(
+        velocity_smoke.storage.surface, velocity_smoke.grid, velocity_smoke.box,
+        vertex_velocity_smoke.storage.buffer.data(), vertex_velocity_smoke.grid, vertex_velocity_smoke.box);
     check_launch("resample_field (cell to vertex)");
     show_field("Velocity and smoke / cell FP16x4 array -> vertex FP16x4 linear", vertex_velocity_smoke, stream);
 
     pyro::Field<pyro::FP32x4, pyro::Location::Vertex, pyro::Array> vertex_velocity_smoke_fp32(grid);
-    convert_field<<<blocks_for(vertex_velocity_smoke_fp32.box.extent), threads, 0, stream.get()>>>(vertex_velocity_smoke.read_view(), vertex_velocity_smoke_fp32.write_view());
+    convert_field<decltype(vertex_velocity_smoke), decltype(vertex_velocity_smoke_fp32)><<<blocks_for(vertex_velocity_smoke_fp32.box.extent), threads, 0, stream.get()>>>(
+        vertex_velocity_smoke.storage.buffer.data(), vertex_velocity_smoke.box,
+        vertex_velocity_smoke_fp32.storage.surface, vertex_velocity_smoke_fp32.box);
     check_launch("convert_field (linear to array)");
     show_field("Vertex velocity and smoke / FP16x4 linear -> FP32x4 array", vertex_velocity_smoke_fp32, stream);
 
     pyro::Field<pyro::FP32, pyro::Location::EdgeX, pyro::Linear> edge_scalar(grid, stream, pool);
-    initialize_and_show("EdgeX scalar / FP32 linear", edge_scalar);
+    initialize_and_show("EdgeX scalar / FP32 linear", edge_scalar, edge_scalar.storage.buffer.data());
 }
