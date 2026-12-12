@@ -31,6 +31,9 @@ target_sources(pyro PRIVATE
         grid/grid.cuh
         grid/field.cuh
         grid/vector_field.cuh
+        grid/boundary.cuh
+        grid/boundary.cu
+        grid/interpolation.cuh
         grid/sampling.cuh)
 target_link_libraries(pyro PRIVATE CUDA::cudart)
 
