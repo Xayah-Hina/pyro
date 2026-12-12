@@ -29,7 +29,9 @@ target_sources(pyro PRIVATE
         core/memory.cuh
         core/memory.cu
         grid/grid.cuh
-        grid/field.cuh)
+        grid/field.cuh
+        grid/vector_field.cuh
+        grid/sampling.cuh)
 target_link_libraries(pyro PRIVATE CUDA::cudart)
 
 if (WIN32)

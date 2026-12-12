@@ -1,44 +1,106 @@
 #ifndef PYRO_GRID_GRID_CUH
 #define PYRO_GRID_GRID_CUH
+#include <concepts>
+#include <cstddef>
 #include <vector_types.h>
 namespace pyro {
-    enum struct Location { Cell, Vertex, FaceX, FaceY, FaceZ, EdgeX, EdgeY, EdgeZ };
-    template <Location site>
-    struct LocationTraits {
-        static constexpr int3 extent_increment = []() consteval -> int3 {
-            switch (site) {
-            case Location::Cell: return {0, 0, 0};
-            case Location::Vertex: return {1, 1, 1};
-            case Location::FaceX: return {1, 0, 0};
-            case Location::FaceY: return {0, 1, 0};
-            case Location::FaceZ: return {0, 0, 1};
-            case Location::EdgeX: return {0, 1, 1};
-            case Location::EdgeY: return {1, 0, 1};
-            case Location::EdgeZ: return {1, 1, 0};
-            }
-            throw "Unknown grid location";
-        }();
-        static constexpr float3 offset{extent_increment.x ? 0.f : .5f, extent_increment.y ? 0.f : .5f, extent_increment.z ? 0.f : .5f};
+    enum struct Location : unsigned char {
+        Cell   = 0b000,
+        FaceX  = 0b001,
+        FaceY  = 0b010,
+        FaceZ  = 0b100,
+        EdgeX  = 0b110,
+        EdgeY  = 0b101,
+        EdgeZ  = 0b011,
+        Vertex = 0b111
     };
+
+    enum struct PeriodicAxes : unsigned char {
+        None = 0b000,
+        X    = 0b001,
+        Y    = 0b010,
+        Z    = 0b100,
+        XY   = 0b011,
+        XZ   = 0b101,
+        YZ   = 0b110,
+        XYZ  = 0b111
+    };
+
+    template <typename T>
+    concept IndexCoordinate = std::same_as<T, int3> || std::same_as<T, float3>;
+
+    struct IndexBox {
+        int3 first, extent;
+
+        __host__ __device__ constexpr std::size_t size() const { return static_cast<std::size_t>(extent.x) * extent.y * extent.z; }
+
+        template <IndexCoordinate T = int3>
+        __host__ __device__ constexpr T local_index(T index) const { return {index.x - first.x, index.y - first.y, index.z - first.z}; }
+
+        template <IndexCoordinate T = int3>
+        __host__ __device__ constexpr T global_index(T local) const { return {local.x + first.x, local.y + first.y, local.z + first.z}; }
+
+        __host__ __device__ constexpr IndexBox expanded(int3 lower, int3 upper) const {
+            return {{first.x - lower.x, first.y - lower.y, first.z - lower.z},
+                    {extent.x + lower.x + upper.x, extent.y + lower.y + upper.y, extent.z + lower.z + upper.z}};
+        }
+    };
+
+    template <typename Preset>
     struct Grid {
-        int3 resolution;
-        float3 origin;
-        float3 spacing;
+        static constexpr int3 resolution   = Preset::resolution;
+        static constexpr float3 origin     = Preset::origin;
+        static constexpr float3 spacing    = Preset::spacing;
+        static constexpr bool isotropic    = spacing.x == spacing.y && spacing.y == spacing.z;
+        static constexpr float cell_volume = spacing.x * spacing.y * spacing.z;
+        static constexpr float3 inverse_spacing{1.f / spacing.x, 1.f / spacing.y, 1.f / spacing.z};
+        static constexpr float3 physical_extent{resolution.x * spacing.x, resolution.y * spacing.y, resolution.z * spacing.z};
+        static constexpr float3 face_areas{spacing.y * spacing.z, spacing.z * spacing.x, spacing.x * spacing.y};
+
         template <Location site>
-        __host__ __device__ constexpr int3 extent() const {
-            constexpr auto increment = LocationTraits<site>::extent_increment;
-            return {resolution.x + increment.x, resolution.y + increment.y, resolution.z + increment.z};
-        }
+        static constexpr int location_bits = static_cast<int>(site);
+
         template <Location site>
-        __host__ __device__ constexpr float3 index_to_world(int3 index) const {
-            constexpr auto offset = LocationTraits<site>::offset;
-            return {origin.x + (index.x + offset.x) * spacing.x, origin.y + (index.y + offset.y) * spacing.y, origin.z + (index.z + offset.z) * spacing.z};
-        }
+        static constexpr float3 offset{(location_bits<site> & 1) ? 0.f : .5f, (location_bits<site> & 2) ? 0.f : .5f, (location_bits<site> & 4) ? 0.f : .5f};
+
         template <Location site>
-        __host__ __device__ constexpr float3 world_to_index(float3 position) const {
-            constexpr auto offset = LocationTraits<site>::offset;
-            return {(position.x - origin.x) / spacing.x - offset.x, (position.y - origin.y) / spacing.y - offset.y, (position.z - origin.z) / spacing.z - offset.z};
+        __host__ __device__ static constexpr int3 extent(PeriodicAxes periodic = PeriodicAxes::None) {
+            const int bits = location_bits<site> & ~static_cast<int>(periodic);
+            return {resolution.x + (bits & 1), resolution.y + ((bits >> 1) & 1), resolution.z + ((bits >> 2) & 1)};
         }
+
+        template <Location site>
+        __host__ __device__ static constexpr IndexBox index_box(PeriodicAxes periodic = PeriodicAxes::None) { return {{}, extent<site>(periodic)}; }
+
+        __host__ __device__ static constexpr float3 world_to_grid(float3 position) {
+            constexpr auto o   = origin;
+            constexpr auto inv = inverse_spacing;
+            return {(position.x - o.x) * inv.x, (position.y - o.y) * inv.y, (position.z - o.z) * inv.z};
+        }
+
+        __host__ __device__ static constexpr float3 grid_to_world(float3 point) {
+            constexpr auto o = origin;
+            constexpr auto h = spacing;
+            return {o.x + point.x * h.x, o.y + point.y * h.y, o.z + point.z * h.z};
+        }
+
+        template <Location site, IndexCoordinate T = int3>
+        __host__ __device__ static constexpr float3 index_to_grid(T index) {
+            constexpr auto shift = offset<site>;
+            return {index.x + shift.x, index.y + shift.y, index.z + shift.z};
+        }
+
+        template <Location site>
+        __host__ __device__ static constexpr float3 grid_to_index(float3 point) {
+            constexpr auto shift = offset<site>;
+            return {point.x - shift.x, point.y - shift.y, point.z - shift.z};
+        }
+
+        template <Location site, IndexCoordinate T = int3>
+        __host__ __device__ static constexpr float3 index_to_world(T index) { return grid_to_world(index_to_grid<site>(index)); }
+
+        template <Location site>
+        __host__ __device__ static constexpr float3 world_to_index(float3 position) { return grid_to_index<site>(world_to_grid(position)); }
     };
 }
 #endif
