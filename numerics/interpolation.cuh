@@ -1,5 +1,5 @@
-#ifndef PYRO_GRID_INTERPOLATION_CUH
-#define PYRO_GRID_INTERPOLATION_CUH
+#ifndef PYRO_NUMERICS_INTERPOLATION_CUH
+#define PYRO_NUMERICS_INTERPOLATION_CUH
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda_runtime.h>

@@ -14,8 +14,10 @@ namespace pyro {
         requires std::same_as<typename Format::Value, float>
     struct VectorField<GridType, Format, arrangement, kind, axes, Layers> {
         using Domain = GridType;
+        using Value  = float3;
 
         static constexpr VectorLayout vector_layout = arrangement;
+        static constexpr PeriodicAxes periodic      = axes;
         static constexpr bool collocated            = arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex;
 
         template <Location face, Location edge>
@@ -72,9 +74,11 @@ namespace pyro {
         requires std::same_as<typename Format::Value, float4> && (arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex)
     struct VectorField<GridType, Format, arrangement, kind, axes, Layers> {
         using Domain = GridType;
+        using Value  = float3;
         using Packed = Field<Domain, Format, arrangement == VectorLayout::Cell ? Location::Cell : Location::Vertex, kind, axes, Layers>;
 
         static constexpr VectorLayout vector_layout = arrangement;
+        static constexpr PeriodicAxes periodic      = axes;
         static constexpr bool collocated            = true;
 
         template <bool writable>

@@ -7,7 +7,6 @@
 #include <cuda_runtime.h>
 
 namespace pyro {
-    enum struct Axis : unsigned char { X, Y, Z };
     enum struct Side : unsigned char { Low, High };
     enum struct Condition : unsigned char { Dirichlet, Neumann, Robin };
     enum struct Extension : unsigned char { Constrained, Constant, Clamp, Even, Odd, Linear };
@@ -54,25 +53,7 @@ namespace pyro {
     using BoundaryConditions = BoundaryValues<FaceCondition>;
 
     template <typename Lattice, Axis axis>
-    struct BoundaryAxis {
-        using Domain = typename Lattice::Domain;
-
-        template <typename T>
-        __host__ __device__ static constexpr auto& component(T& v) {
-            if constexpr (axis == Axis::X) return v.x;
-            if constexpr (axis == Axis::Y) return v.y;
-            return v.z;
-        }
-
-        static constexpr int bit        = 1 << static_cast<int>(axis);
-        static constexpr bool periodic  = (static_cast<int>(Lattice::periodic) & bit) != 0;
-        static constexpr bool on_grid   = (static_cast<int>(Lattice::location) & bit) != 0;
-        static constexpr int length     = component(Domain::resolution);
-        static constexpr float spacing  = component(Domain::spacing);
-        static constexpr int count      = component(Lattice::active_box.extent);
-        static constexpr int lower      = component(Lattice::GhostLayers::lower);
-        static constexpr int upper      = component(Lattice::GhostLayers::upper);
-
+    struct BoundaryAxis : FieldAxis<Lattice, axis> {
         template <GhostRegion region>
         __host__ __device__ static constexpr IndexBox plane() {
             constexpr auto active  = Lattice::active_box;
@@ -102,17 +83,9 @@ namespace pyro {
             return true;
         }
 
-        __host__ __device__ static constexpr int wrap(int i) {
-            const int r = i % length;
-            return r < 0 ? r + length : r;
-        }
-        __host__ __device__ static float wrap(float coordinate) {
-            const float r = fmodf(coordinate, static_cast<float>(length));
-            const float wrapped = r < 0.f ? r + length : r;
-            return wrapped == length ? 0.f : wrapped;
-        }
         __host__ __device__ static constexpr int mirror(int i, Side side) {
-            return (side == Side::Low ? 0 : 2 * length) - i - !on_grid;
+            using Geometry = FieldAxis<Lattice, axis>;
+            return (side == Side::Low ? 0 : 2 * Geometry::length) - i - !Geometry::on_grid;
         }
     };
 

@@ -1,8 +1,8 @@
-#ifndef PYRO_GRID_SAMPLING_CUH
-#define PYRO_GRID_SAMPLING_CUH
-#include "boundary.cuh"
+#ifndef PYRO_NUMERICS_SAMPLING_CUH
+#define PYRO_NUMERICS_SAMPLING_CUH
 #include "interpolation.cuh"
-#include "vector_field.cuh"
+#include "../grid/boundary.cuh"
+#include "../grid/field.cuh"
 #include <cuda/std/array>
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -16,9 +16,9 @@ namespace pyro {
 
         template <typename Lattice>
         __device__ static float3 grid_to_index(float3 point) {
-            using X = BoundaryAxis<Lattice, Axis::X>;
-            using Y = BoundaryAxis<Lattice, Axis::Y>;
-            using Z = BoundaryAxis<Lattice, Axis::Z>;
+            using X = FieldAxis<Lattice, Axis::X>;
+            using Y = FieldAxis<Lattice, Axis::Y>;
+            using Z = FieldAxis<Lattice, Axis::Z>;
             if constexpr (X::periodic) if (point.x < 0.f || point.x >= X::length) point.x = X::wrap(point.x);
             if constexpr (Y::periodic) if (point.y < 0.f || point.y >= Y::length) point.y = Y::wrap(point.y);
             if constexpr (Z::periodic) if (point.z < 0.f || point.z >= Z::length) point.z = Z::wrap(point.z);

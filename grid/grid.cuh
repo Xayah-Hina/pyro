@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <vector_types.h>
 namespace pyro {
+    enum struct Axis : unsigned char { X, Y, Z };
+
     enum struct Location : unsigned char {
         Cell   = 0b000,
         FaceX  = 0b001,

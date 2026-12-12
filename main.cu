@@ -1,6 +1,8 @@
 #include "grid/boundary.cuh"
-#include "grid/sampling.cuh"
 #include "grid/vector_field.cuh"
+#include "numerics/operators.cuh"
+#include "numerics/sampling.cuh"
+#include "numerics/transfer.cuh"
 #include <cstdio>
 #include <cuda/stream>
 #include <exception>
@@ -26,6 +28,11 @@ namespace {
     using Vertices       = pyro::VectorField<Domain, pyro::FP16, pyro::VectorLayout::Vertex, pyro::Storage::Array, pyro::PeriodicAxes::XYZ>;
     using PackedVertices = pyro::VectorField<Domain, pyro::FP32x4, pyro::VectorLayout::Vertex, pyro::Storage::Linear, pyro::PeriodicAxes::XYZ, pyro::Ghost<1, 1, 1, 2, 2, 2>>;
 
+    using PeriodicScalar = pyro::Field<Domain, pyro::FP32, pyro::Location::Vertex, pyro::Storage::Linear, pyro::PeriodicAxes::XYZ>;
+    using PeriodicEdges  = pyro::VectorField<Domain, pyro::FP32, pyro::VectorLayout::Edge, pyro::Storage::Linear, pyro::PeriodicAxes::XYZ>;
+    using PeriodicFaces  = pyro::VectorField<Domain, pyro::FP32, pyro::VectorLayout::MAC, pyro::Storage::Array, pyro::PeriodicAxes::XYZ>;
+    using Second         = pyro::Operators<2>;
+    using Fourth         = pyro::Operators<4>;
     using Linear         = pyro::Sampler<pyro::Filter::Trilinear>;
     using Cubic          = pyro::Sampler<pyro::Filter::CatmullRom>;
     using Monotone       = pyro::Sampler<pyro::Filter::MonotoneCubic>;
@@ -40,7 +47,7 @@ namespace {
 
     static_assert(pyro::BoundaryAxis<Pressure, pyro::Axis::X>::mirror(-1, pyro::Side::Low) == 0);
     static_assert(pyro::BoundaryAxis<Faces::X, pyro::Axis::X>::mirror(-1, pyro::Side::Low) == 1);
-    static_assert(pyro::BoundaryAxis<Vertices::X, pyro::Axis::X>::wrap(-17) == 7);
+    static_assert(pyro::FieldAxis<Vertices::X, pyro::Axis::X>::wrap(-17) == 7);
 
     __global__ void initialize(Pressure::WriteView pressure, Smoke::WriteView smoke, Pair::WriteView pair, Cells::WriteView cells, Vertices::WriteView vertices, Faces::WriteView faces, Edges::WriteView edges) {
         const int i = threadIdx.x;
@@ -67,12 +74,6 @@ namespace {
         edges.x.store(7, 6, 4, 4.f);
         edges.y.store(7, 5, 4, 5.f);
         edges.z.store(7, 6, 3, 6.f);
-    }
-
-    template <typename Read, typename Write>
-    __global__ void convert(Read src, Write dst) {
-        const int3 index{static_cast<int>(threadIdx.x), static_cast<int>(threadIdx.y), static_cast<int>(threadIdx.z)};
-        dst.store(index, src.load(index));
     }
 
     struct Checks {
@@ -146,6 +147,31 @@ namespace {
         *result += checks.failures;
     }
 
+    __global__ void polynomial(Pressure::WriteView dst) {
+        constexpr auto box = Pressure::storage_box;
+        const auto index = box.global_index({static_cast<int>(threadIdx.x), static_cast<int>(threadIdx.y), static_cast<int>(threadIdx.z)});
+        const auto p = Domain::index_to_world<pyro::Location::Cell>(index);
+        dst.store(index, p.x * p.x + p.y * p.y + p.z * p.z + p.x * p.y);
+    }
+
+    __global__ void inspect_operators(Pressure::ReadView scalar, Faces::ReadView faces, Cells::ReadView grad, Smoke::ReadView lap, FloatPair::ReadView pair, PeriodicScalar::ReadView dg, PeriodicScalar::ReadView fused, PeriodicFaces::ReadView curl, int* result) {
+        Checks checks;
+        constexpr int3 index{2, 2, 1};
+        constexpr auto p = Domain::index_to_world<pyro::Location::Cell>(index);
+        const auto g = grad.load(index);
+        checks.expect(g.x == 2.f * p.x + p.y && g.y == 2.f * p.y + p.x && g.z == 2.f * p.z, "collocated gradient");
+        checks.expect(Fourth::gradient<pyro::Axis::X>(scalar, index) == faces.x.load(index), "staggered gradient");
+        checks.expect(Fourth::divergence(faces, index) == 6.f && lap.load(index) == 6.f, "quadratic Laplacian");
+        checks.expect(Fourth::mixed_derivative<pyro::Axis::X, pyro::Axis::Y>(scalar, index) == 1.f, "mixed derivative");
+        checks.expect(Second::second_derivative<pyro::Axis::Y>(scalar, index) == 2.f, "second derivative");
+        checks.expect(Second::derivative<pyro::Axis::X>(pair, index).y == -2.f, "two-channel derivative");
+        const auto rotation = Second::curl(grad, index);
+        checks.expect(rotation.x == 0.f && rotation.y == 0.f && rotation.z == 0.f, "collocated curl of gradient");
+        checks.expect(curl.x.load(0, 0, 0) == 0.f && curl.y.load(0, 0, 0) == 0.f && curl.z.load(0, 0, 0) == 0.f, "periodic curl of gradient");
+        checks.expect(fabsf(dg.load(0, 0, 0) - fused.load(0, 0, 0)) < 1.e-5f, "periodic div grad");
+        *result += checks.failures;
+    }
+
     void check_cuda(cudaError_t error) {
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
     }
@@ -178,11 +204,9 @@ int main() try {
     constexpr dim3 samples(Preset::resolution.x, Preset::resolution.y, Preset::resolution.z);
     initialize<<<1, samples, 0, stream.get()>>>(pressure.write_view(), smoke.write_view(), pair.write_view(), cells.write_view(), vertices.write_view(), faces.write_view(), edges.write_view());
     check_cuda(cudaGetLastError());
-    convert<<<1, samples, 0, stream.get()>>>(pair.read_view(), float_pair.write_view());
-    check_cuda(cudaGetLastError());
-    convert<<<1, samples, 0, stream.get()>>>(cells.read_view(), packed_cells.write_view());
-    check_cuda(cudaGetLastError());
-    convert<<<1, samples, 0, stream.get()>>>(vertices.read_view(), packed_vertices.write_view());
+    pyro::Transfer<2>::apply(pair.read_view(), float_pair.write_view(), stream);
+    pyro::Transfer<2>::apply(cells.read_view(), packed_cells.write_view(), stream);
+    pyro::Transfer<2>::apply(vertices.read_view(), packed_vertices.write_view(), stream);
     check_cuda(cudaGetLastError());
     pyro::Boundary<> boundary;
     boundary.conditions[0].x_high = {pyro::Condition::Robin, 4.f, 1.f};
@@ -207,6 +231,36 @@ int main() try {
     check_cuda(cudaGetLastError());
 
     inspect_vectors<<<1, 1, 0, stream.get()>>>(cells.read_view(), packed_cells.read_view(), vertices.read_view(), faces.read_view(), cell_texture.texture, textures, result.data());
+    check_cuda(cudaGetLastError());
+
+    constexpr auto n = Pressure::storage_box.extent;
+    polynomial<<<1, dim3(n.x, n.y, n.z), 0, stream.get()>>>(pressure.write_view());
+    Fourth::gradient(pressure.read_view(), cells.write_view(), stream);
+    Fourth::gradient(pressure.read_view(), faces.write_view(), stream);
+    Fourth::laplacian(pressure.read_view(), smoke.write_view(), stream);
+    Second::laplacian(cells.read_view(), packed_cells.write_view(), stream, pyro::Boundary<float3>{}, pyro::BoundaryValues<float3>{});
+    check_cuda(cudaGetLastError());
+
+    PeriodicEdges gradient(stream, pool);
+    PeriodicFaces curl;
+    PeriodicScalar dg(stream, pool);
+    PeriodicScalar fused(stream, pool);
+    const cuda::std::array<pyro::Boundary<float>, 3> periodic{};
+    const cuda::std::array<pyro::BoundaryValues<float>, 3> zero{};
+    Fourth::gradient(vertices.x.read_view(), gradient.write_view(), stream, periodic[0], zero[0]);
+    Fourth::divergence(gradient.read_view(), dg.write_view(), stream, periodic, zero);
+    Fourth::curl(gradient.read_view(), curl.write_view(), stream, periodic, zero);
+    Fourth::div_grad(vertices.x.read_view(), fused.write_view(), stream, periodic[0], zero[0]);
+    check_cuda(cudaGetLastError());
+    inspect_operators<<<1, 1, 0, stream.get()>>>(pressure.read_view(), faces.read_view(), cells.read_view(), smoke.read_view(), float_pair.read_view(), dg.read_view(), fused.read_view(), curl.read_view(), result.data());
+    check_cuda(cudaGetLastError());
+
+    pyro::Transfer<4>::apply(pressure.read_view(), faces.x.write_view(), stream);
+    pyro::Transfer<2>::apply(faces.read_view(), cells.write_view(), stream);
+    pyro::Transfer<4>::apply(cells.read_view(), faces.write_view(), stream, vector, pyro::BoundaryValues<float3>{});
+    pyro::Transfer<2>::apply(packed_vertices.read_view(), curl.write_view(), stream);
+    pyro::Transfer<2>::apply(curl.read_view(), gradient.write_view(), stream, periodic, zero);
+    pyro::Transfer<4>::apply(gradient.read_view(), packed_vertices.write_view(), stream, periodic, zero);
     check_cuda(cudaGetLastError());
 
     int failures;

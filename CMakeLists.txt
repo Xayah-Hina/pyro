@@ -33,8 +33,11 @@ target_sources(pyro PRIVATE
         grid/vector_field.cuh
         grid/boundary.cuh
         grid/boundary.cu
-        grid/interpolation.cuh
-        grid/sampling.cuh)
+        numerics/interpolation.cuh
+        numerics/sampling.cuh
+        numerics/difference.cuh
+        numerics/operators.cuh
+        numerics/transfer.cuh)
 target_link_libraries(pyro PRIVATE CUDA::cudart)
 
 if (WIN32)
