@@ -3,11 +3,19 @@
 #include "interpolation.cuh"
 #include "../grid/boundary.cuh"
 #include "../grid/field.cuh"
+#include <cfloat>
 #include <cuda/std/array>
+#include <cuda/std/bit>
 #include <cuda_runtime.h>
 #include <type_traits>
 
 namespace pyro {
+    template <typename T>
+    struct SampleBounds {
+        T minimum, maximum;
+        T linear{};
+    };
+
     template <Filter filter, bool interior_fast_path = true>
     struct Sampler {
         using Line = Interpolation<filter>;
@@ -57,6 +65,71 @@ namespace pyro {
         }
 
         template <typename View>
+            requires (View::FieldType::periodic == PeriodicAxes::XYZ)
+        __device__ static auto sample_periodic(View field, float3 point) {
+            if constexpr (std::is_void_v<typename View::Lattice>) {
+                return float3{sample_periodic(field.x, point), sample_periodic(field.y, point), sample_periodic(field.z, point)};
+            } else {
+                using T = typename View::FieldType::Value;
+                return sample(field, point, Boundary<T>{}, BoundaryValues<T>{});
+            }
+        }
+
+        template <bool reconstruct, Axis axis = Axis::X, typename View, typename Rules = std::nullptr_t>
+            requires (filter == Filter::Trilinear && (View::FieldType::periodic == PeriodicAxes::XYZ || Rules::periodic == View::FieldType::periodic))
+        __device__ static auto neighborhood(View field, float3 point, const Rules& rules = nullptr) {
+            using Lattice = typename View::Lattice;
+            using T = typename View::FieldType::Value;
+            if constexpr (std::is_void_v<Lattice>) {
+                const auto x = neighborhood<reconstruct, Axis::X>(field.x, point, rules);
+                const auto y = neighborhood<reconstruct, Axis::Y>(field.y, point, rules);
+                const auto z = neighborhood<reconstruct, Axis::Z>(field.z, point, rules);
+                return SampleBounds<float3>{{x.minimum, y.minimum, z.minimum}, {x.maximum, y.maximum, z.maximum}, {x.linear, y.linear, z.linear}};
+            } else {
+                constexpr int channels = sizeof(T) / sizeof(float);
+                using Components = cuda::std::array<float, channels>;
+                constexpr auto n = Lattice::active_box.extent;
+                const Stencil stencil{grid_to_index<Lattice>(point), n};
+                Components low, high;
+                #pragma unroll
+                for (int c = 0; c < channels; ++c) {
+                    low[c] = FLT_MAX;
+                    high[c] = -FLT_MAX;
+                }
+                const auto read = [&](int3 index) {
+                    const auto value = [&] {
+                        if constexpr (std::is_null_pointer_v<Rules>) {
+                            if (index.x < 0) index.x += n.x;
+                            if (index.y < 0) index.y += n.y;
+                            if (index.z < 0) index.z += n.z;
+                            if (index.x >= n.x) index.x -= n.x;
+                            if (index.y >= n.y) index.y -= n.y;
+                            if (index.z >= n.z) index.z -= n.z;
+                            return field.load(index);
+                        } else {
+                            if constexpr (interior_fast_path) if (stencil.interior(n)) return field.load(index);
+                            return rules.template load<axis>(field, index);
+                        }
+                    }();
+                    const auto data = cuda::std::bit_cast<Components>(value);
+                    #pragma unroll
+                    for (int c = 0; c < channels; ++c) {
+                        low[c] = fminf(low[c], data[c]);
+                        high[c] = fmaxf(high[c], data[c]);
+                    }
+                    return value;
+                };
+                T linear{};
+                if constexpr (reconstruct) linear = stencil.evaluate(read);
+                else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) read({stencil.x.base + (i & 1), stencil.y.base + ((i >> 1) & 1), stencil.z.base + (i >> 2)});
+                }
+                return SampleBounds<T>{cuda::std::bit_cast<T>(low), cuda::std::bit_cast<T>(high), linear};
+            }
+        }
+
+        template <typename View>
         __device__ static auto sample_clamped(View field, float3 point) {
             using Lattice = typename View::Lattice;
             if constexpr (std::is_void_v<Lattice>) {
@@ -74,7 +147,6 @@ namespace pyro {
             }
         }
 
-    private:
         struct Stencil {
             Line x, y, z;
 

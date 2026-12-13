@@ -81,8 +81,8 @@ namespace pyro {
         template <typename T>
         __host__ __device__ static constexpr auto& component(T& v) {
             if constexpr (axis == Axis::X) return v.x;
-            if constexpr (axis == Axis::Y) return v.y;
-            return v.z;
+            else if constexpr (axis == Axis::Y) return v.y;
+            else return v.z;
         }
 
         static constexpr int bit       = 1 << static_cast<int>(axis);

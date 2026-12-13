@@ -1,0 +1,42 @@
+#ifndef PYRO_FLUID_STATE_CUH
+#define PYRO_FLUID_STATE_CUH
+#include "../grid/vector_field.cuh"
+#include <concepts>
+#include <cuda/memory_pool>
+#include <cuda/stream>
+
+namespace pyro {
+    template <typename Faces>
+        requires (Faces::vector_layout == VectorLayout::MAC)
+    struct MacState {
+        using Domain = typename Faces::Domain;
+        using Velocity = Faces;
+        using FaceVelocity = Faces;
+        static constexpr auto periodic = Faces::periodic;
+
+        Faces face[2];
+        int current{};
+
+        MacState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            : face{{stream, pool}, {stream, pool}} {}
+    };
+
+    template <typename Cells, typename Faces>
+        requires (Cells::vector_layout == VectorLayout::Cell && Faces::vector_layout == VectorLayout::MAC)
+              && std::same_as<typename Cells::Domain, typename Faces::Domain> && (Cells::periodic == Faces::periodic)
+    struct CellState {
+        using Domain = typename Cells::Domain;
+        using Velocity = Cells;
+        using FaceVelocity = Faces;
+        static constexpr auto periodic = Faces::periodic;
+
+        Cells cell[2];
+        Faces face[2];
+        int current{};
+
+        CellState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            : cell{{stream, pool}, {stream, pool}},
+              face{{stream, pool}, {stream, pool}} {}
+    };
+}
+#endif
