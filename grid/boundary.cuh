@@ -1,6 +1,7 @@
 #ifndef PYRO_GRID_BOUNDARY_CUH
 #define PYRO_GRID_BOUNDARY_CUH
 #include "field.cuh"
+#include <concepts>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda/stream>
@@ -21,8 +22,8 @@ namespace pyro {
 
     struct FaceCondition {
         Condition kind = Condition::Neumann;
-        float a = 1.f;
-        float b = 1.f;
+        float a        = 1.f;
+        float b        = 1.f;
 
         __host__ __device__ constexpr bool prescribed() const { return kind == Condition::Dirichlet || (kind == Condition::Robin && b == 0.f); }
 
@@ -43,7 +44,7 @@ namespace pyro {
     struct BoundaryValues {
         T x_low{}, x_high{}, y_low{}, y_high{}, z_low{}, z_high{};
 
-        __host__ __device__ constexpr T at(Axis axis, Side side, int3 = {}) const {
+        __host__ __device__ constexpr T at(Axis axis, Side side) const {
             if (axis == Axis::X) return side == Side::Low ? x_low : x_high;
             if (axis == Axis::Y) return side == Side::Low ? y_low : y_high;
             return side == Side::Low ? z_low : z_high;
@@ -73,34 +74,33 @@ namespace pyro {
         template <GhostRegion region>
         __device__ static bool thread_index(int layer, int3& index) {
             constexpr auto box = plane<region>();
-            const int u = blockIdx.x * 32 + threadIdx.x;
-            const int v = blockIdx.y * 8 + threadIdx.y;
-            if constexpr (box.extent.x % 32 != 0) if (u >= box.extent.x) return false;
-            if constexpr (box.extent.y % 8 != 0) if (v >= box.extent.y) return false;
+            const int u        = blockIdx.x * 32 + threadIdx.x;
+            const int v        = blockIdx.y * 8 + threadIdx.y;
+            if constexpr (box.extent.x % 32 != 0)
+                if (u >= box.extent.x) return false;
+            if constexpr (box.extent.y % 8 != 0)
+                if (v >= box.extent.y) return false;
             if constexpr (axis == Axis::X) index = {layer, u, v};
             if constexpr (axis == Axis::Y) index = {u + box.first.x, layer, v};
             if constexpr (axis == Axis::Z) index = {u + box.first.x, v + box.first.y, layer};
             return true;
         }
 
-        __host__ __device__ static constexpr int mirror(int i, Side side) {
-            using Geometry = FieldAxis<Lattice, axis>;
-            return (side == Side::Low ? 0 : 2 * Geometry::length) - i - !Geometry::on_grid;
-        }
+        __host__ __device__ static constexpr int mirror(int i, Side side) { return (side == Side::Low ? 0 : 2 * BoundaryAxis::length) - i - !BoundaryAxis::on_grid; }
     };
 
     namespace detail {
         template <Axis axis, typename T, typename View>
         __global__ void constrain_planes(View field, unsigned mask, T low, T high) {
-            using Geometry   = BoundaryAxis<typename View::Lattice, axis>;
+            using Geometry         = BoundaryAxis<typename View::Lattice, axis>;
             constexpr int channels = sizeof(T) / sizeof(float);
-            using Components = cuda::std::array<float, channels>;
+            using Components       = cuda::std::array<float, channels>;
             constexpr unsigned all = (1u << channels) - 1;
-            const bool upper = (mask & all) == 0 || blockIdx.z != 0;
+            const bool upper       = (mask & all) == 0 || blockIdx.z != 0;
             int3 index;
             if (!Geometry::template thread_index<GhostRegion::Faces>(upper ? Geometry::length : 0, index)) return;
             const unsigned selected = upper ? mask >> channels : mask & all;
-            const T value = upper ? high : low;
+            const T value           = upper ? high : low;
             if constexpr (channels == 1) {
                 field.store(index, value);
             } else {
@@ -108,17 +108,18 @@ namespace pyro {
                     field.store(index, value);
                     return;
                 }
-                auto data = cuda::std::bit_cast<Components>(field.load(index));
+                auto data             = cuda::std::bit_cast<Components>(field.load(index));
                 const auto prescribed = cuda::std::bit_cast<Components>(value);
-                #pragma unroll
-                for (int c = 0; c < channels; ++c) if (selected & (1u << c)) data[c] = prescribed[c];
+#pragma unroll
+                for (int c = 0; c < channels; ++c)
+                    if (selected & (1u << c)) data[c] = prescribed[c];
                 field.store(index, cuda::std::bit_cast<T>(data));
             }
         }
 
         template <Axis axis, GhostRegion region, typename View, typename Rules, typename Values>
         __global__ void fill_planes(View field, Rules boundary, Values values) {
-            using Geometry = BoundaryAxis<typename View::Lattice, axis>;
+            using Geometry  = BoundaryAxis<typename View::Lattice, axis>;
             const int layer = static_cast<int>(blockIdx.z) - Geometry::lower;
             int3 index;
             if (!Geometry::template thread_index<region>(layer < 0 ? layer : Geometry::count + layer, index)) return;
@@ -127,34 +128,33 @@ namespace pyro {
 
         template <Axis axis, typename View, typename Maps>
         __global__ void reflect_planes(View field, Maps low, Maps high) {
-            using Geometry = BoundaryAxis<typename View::Lattice, axis>;
+            using Geometry   = BoundaryAxis<typename View::Lattice, axis>;
             const bool upper = blockIdx.z >= Geometry::lower;
             int3 index;
             if (!Geometry::template thread_index<GhostRegion::Faces>(upper ? Geometry::count : -1, index)) return;
-            int3 source = index;
+            int3 source                 = index;
             Geometry::component(source) = Geometry::mirror(Geometry::component(index), upper ? Side::High : Side::Low);
-            const auto sample = field.load(source);
-            using Value = decltype(field.load(source));
-            constexpr int channels = sizeof(Value) / sizeof(float);
-            auto result = cuda::std::bit_cast<cuda::std::array<float, channels>>(sample);
-            #pragma unroll
+            const auto sample           = field.load(source);
+            constexpr int channels      = sizeof(sample) / sizeof(float);
+            auto result                 = cuda::std::bit_cast<cuda::std::array<float, channels>>(sample);
+#pragma unroll
             for (int c = 0; c < channels; ++c) result[c] = (upper ? high[c] : low[c]).apply(result[c]);
-            field.store(index, cuda::std::bit_cast<Value>(result));
+            field.store(index, cuda::std::bit_cast<decltype(field.load(source))>(result));
         }
     }
 
-    template <typename T = float>
+    template <typename T>
     struct Boundary {
         static constexpr int channels = sizeof(T) / sizeof(float);
-        using Components = cuda::std::array<float, channels>;
-        using Maps       = cuda::std::array<Affine, channels>;
+        using Components              = cuda::std::array<float, channels>;
+        using Maps                    = cuda::std::array<Affine, channels>;
 
         BoundaryConditions conditions[channels]{};
         BoundaryValues<Extension> extension{};
 
-        template <typename View, typename Values = BoundaryValues<T>>
+        template <typename View, typename Values>
         __device__ T load(View field, int3 index, const Values& values) const {
-            return extend<2>(field, index, values);
+            return extend<2, 0, false>(field, index, values);
         }
 
         template <Axis axis, GhostRegion region, typename View, typename Values>
@@ -172,8 +172,8 @@ namespace pyro {
                     const unsigned mask = constraint_mask(axis, values, low, high);
                     if (!mask) return;
                     constexpr unsigned all = (1u << channels) - 1;
-                    const int depth = (mask & all) && (mask >> channels) ? 2 : 1;
-                    const auto blocks = Geometry::template blocks<GhostRegion::Faces>(depth);
+                    const int depth        = (mask & all) && (mask >> channels) ? 2 : 1;
+                    const auto blocks      = Geometry::template blocks<GhostRegion::Faces>(depth);
                     detail::constrain_planes<axis><<<blocks, dim3(32, 8), 0, stream.get()>>>(field, mask, low, high);
                 }
             };
@@ -182,48 +182,47 @@ namespace pyro {
             apply.template operator()<Axis::Z>();
         }
 
-        template <GhostRegion region = GhostRegion::Faces, typename View, typename Values = BoundaryValues<T>>
+        template <GhostRegion region, typename View, typename Values>
         void fill_ghost(View field, const Values& values, cuda::stream_ref stream) const {
-            const auto fill = [&]<Axis axis>() {
-                using Geometry = BoundaryAxis<typename View::Lattice, axis>;
+            const auto fill = [&]<Axis axis, typename Provider>(const Provider& data) {
+                using Geometry      = BoundaryAxis<typename View::Lattice, axis>;
                 constexpr int depth = Geometry::lower + Geometry::upper;
                 if constexpr (depth != 0) {
                     constexpr auto blocks = Geometry::template blocks<region>(depth);
-                    if constexpr (region == GhostRegion::Faces && !Geometry::periodic && Geometry::lower <= 1 && Geometry::upper <= 1 && std::same_as<Values, BoundaryValues<T>>) {
+                    if constexpr (region == GhostRegion::Faces && !Geometry::periodic && Geometry::lower <= 1 && Geometry::upper <= 1 && std::same_as<Provider, BoundaryValues<T>>) {
                         Maps low{}, high{};
                         constexpr float distance = Geometry::on_grid ? Geometry::spacing : .5f * Geometry::spacing;
-                        if ((!Geometry::lower || reflection(axis, Side::Low, Geometry::on_grid, distance, values, low))
-                            && (!Geometry::upper || reflection(axis, Side::High, Geometry::on_grid, distance, values, high))) {
+                        if ((!Geometry::lower || reflection(axis, Side::Low, Geometry::on_grid, distance, data, low)) && (!Geometry::upper || reflection(axis, Side::High, Geometry::on_grid, distance, data, high))) {
                             detail::reflect_planes<axis><<<blocks, dim3(32, 8), 0, stream.get()>>>(field, low, high);
                             return;
                         }
                     }
-                    detail::fill_planes<axis, region><<<blocks, dim3(32, 8), 0, stream.get()>>>(field, *this, values);
+                    detail::fill_planes<axis, region><<<blocks, dim3(32, 8), 0, stream.get()>>>(field, *this, data);
                 }
             };
-            fill.template operator()<Axis::X>();
-            fill.template operator()<Axis::Y>();
-            fill.template operator()<Axis::Z>();
+            fill.template operator()<Axis::X>(values);
+            fill.template operator()<Axis::Y>(values);
+            fill.template operator()<Axis::Z>(values);
         }
 
     private:
         unsigned constraint_mask(Axis axis, const BoundaryValues<T>& values, T& low, T& high) const;
         bool reflection(Axis axis, Side side, bool on_grid, float distance, const BoundaryValues<T>& values, Maps& maps) const;
 
-        template <int dim, int first = 0, bool ghost = false, typename View, typename Values>
+        template <int dim, int first, bool ghost, typename View, typename Values>
         __device__ T extend(View field, int3 index, const Values& values) const {
             if constexpr (dim < first) {
                 return field.load(index);
             } else {
                 constexpr auto axis = static_cast<Axis>(dim);
-                using Geometry = BoundaryAxis<typename View::Lattice, axis>;
-                int& i = Geometry::component(index);
+                using Geometry      = BoundaryAxis<typename View::Lattice, axis>;
+                int& i              = Geometry::component(index);
                 if constexpr (Geometry::periodic) {
                     if (static_cast<unsigned>(i) >= Geometry::length) i = Geometry::wrap(i);
                     return extend<dim - 1, first, ghost>(field, index, values);
                 } else {
                     constexpr bool single = ghost && Geometry::lower <= Geometry::length && Geometry::upper <= Geometry::length;
-                    const bool outside = static_cast<unsigned>(i) >= Geometry::count;
+                    const bool outside    = static_cast<unsigned>(i) >= Geometry::count;
                     Affine maps[channels]{};
                     T constant{};
                     bool fixed = false;
@@ -235,40 +234,46 @@ namespace pyro {
                             i = end;
                             break;
                         }
+                        const auto prescribed = [&] {
+                            if constexpr (std::same_as<Values, BoundaryValues<T>>) return values.at(axis, side);
+                            else return values.at(axis, side, index);
+                        }();
                         if (mode == Extension::Constant) {
-                            constant = values.at(axis, side, index);
-                            fixed = true;
+                            constant = prescribed;
+                            fixed    = true;
                             break;
                         }
 
-                        const int original = i;
-                        const auto data    = cuda::std::bit_cast<Components>(values.at(axis, side, index));
-                        const int source   = mode == Extension::Linear ? end : Geometry::mirror(i, side);
+                        const int original   = i;
+                        const auto data      = cuda::std::bit_cast<Components>(prescribed);
+                        const int source     = mode == Extension::Linear ? end : Geometry::mirror(i, side);
                         const float distance = .5f * abs(original - source) * Geometry::spacing;
-                        bool second = mode == Extension::Linear;
+                        bool second          = mode == Extension::Linear;
                         if constexpr (Geometry::on_grid) {
-                            #pragma unroll
+#pragma unroll
                             for (int c = 0; c < channels; ++c) {
                                 const auto rule = conditions[c].at(axis, side);
                                 second |= mode == Extension::Constrained && rule.kind == Condition::Robin && rule.b != 0.f;
                             }
                         }
+
                         Components adjacent{};
                         if (second) {
-                            i = mode == Extension::Linear ? (end == 0 ? 1 : end - 1) : end;
+                            i        = mode == Extension::Linear ? (end == 0 ? 1 : end - 1) : end;
                             adjacent = cuda::std::bit_cast<Components>(extend<dim - 1, first, ghost>(field, index, values));
                         }
                         i = source;
-                        #pragma unroll
+
+#pragma unroll
                         for (int c = 0; c < channels; ++c) {
                             Affine map;
                             if (mode == Extension::Odd) map.scale = -1.f;
                             else if (mode == Extension::Linear) {
                                 const float depth = abs(original - end);
-                                map = {1.f + depth, -depth * adjacent[c]};
+                                map               = {1.f + depth, -depth * adjacent[c]};
                             } else if (mode == Extension::Constrained) {
                                 const auto rule = conditions[c].at(axis, side);
-                                map = Geometry::on_grid ? rule.affine(distance, data[c], adjacent[c]) : rule.affine(distance, data[c]);
+                                map             = Geometry::on_grid ? rule.affine(distance, data[c], adjacent[c]) : rule.affine(distance, data[c]);
                             }
                             if constexpr (single) maps[c] = map;
                             else {
@@ -278,10 +283,11 @@ namespace pyro {
                         }
                         if constexpr (single) break;
                     }
+
                     const T sample = fixed ? constant : extend<dim - 1, first, ghost>(field, index, values);
                     if (!outside) return sample;
                     auto result = cuda::std::bit_cast<Components>(sample);
-                    #pragma unroll
+#pragma unroll
                     for (int c = 0; c < channels; ++c) result[c] = maps[c].apply(result[c]);
                     return cuda::std::bit_cast<T>(result);
                 }

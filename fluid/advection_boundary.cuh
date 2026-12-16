@@ -1,39 +1,64 @@
 #ifndef PYRO_FLUID_ADVECTION_BOUNDARY_CUH
 #define PYRO_FLUID_ADVECTION_BOUNDARY_CUH
-#include "flow_boundary.cuh"
 #include "../numerics/trajectory.cuh"
+#include "flow_boundary.cuh"
+#include <array>
+#include <bit>
+#include <cmath>
+#include <concepts>
+#include <cstddef>
+#include <cuda/std/array>
+#include <cuda/std/bit>
+#include <type_traits>
 
 namespace pyro {
     template <typename T>
     struct AdvectionValues {
         BoundaryValues<T> current, next;
 
+        AdvectionValues interval(float from, float to) const {
+            const auto sample = [&](float time) {
+                if (time == 0.f) return current;
+                if (time == 1.f) return next;
+                const auto mix = [&](T x, T y) {
+                    using Data   = std::array<float, sizeof(T) / sizeof(float)>;
+                    auto a       = std::bit_cast<Data>(x);
+                    const auto b = std::bit_cast<Data>(y);
+                    for (std::size_t i = 0; i < a.size(); ++i) a[i] = std::lerp(a[i], b[i], time);
+                    return std::bit_cast<T>(a);
+                };
+                return BoundaryValues<T>{mix(current.x_low, next.x_low), mix(current.x_high, next.x_high), mix(current.y_low, next.y_low), mix(current.y_high, next.y_high), mix(current.z_low, next.z_low), mix(current.z_high, next.z_high)};
+            };
+            return {sample(from), sample(to)};
+        }
+
         __device__ T at(Axis axis, Side side, float time) const {
             using Channels = cuda::std::array<float, sizeof(T) / sizeof(float)>;
-            const auto a = cuda::std::bit_cast<Channels>(current.at(axis, side));
-            const auto b = cuda::std::bit_cast<Channels>(next.at(axis, side));
+            const auto a   = cuda::std::bit_cast<Channels>(current.at(axis, side));
+            const auto b   = cuda::std::bit_cast<Channels>(next.at(axis, side));
             Channels result;
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < static_cast<int>(a.size()); ++i) result[i] = time == 1.f ? b[i] : fmaf(time, b[i] - a[i], a[i]);
             return cuda::std::bit_cast<T>(result);
         }
     };
 
-    template <PeriodicAxes axes, bool velocity = false>
+    template <PeriodicAxes axes, bool velocity>
     struct AdvectionBoundary {
-        static constexpr PeriodicAxes periodic = axes;
+        static constexpr PeriodicAxes periodic    = axes;
         static constexpr bool transports_velocity = velocity;
         unsigned walls{};
 
-        constexpr explicit AdvectionBoundary(const FlowConditions& conditions = {}) {
+        constexpr explicit AdvectionBoundary(const FlowConditions& conditions) {
             for (int d = 0; d < 3; ++d) {
                 if (static_cast<int>(axes) & (1 << d)) continue;
                 const auto axis = static_cast<Axis>(d);
-                for (auto side : {Side::Low, Side::High}) if (conditions.at(axis, side).kind == FlowCondition::SlipWall) walls |= FlowFace::bit(axis, side);
+                for (auto side : {Side::Low, Side::High})
+                    if (conditions.at(axis, side).is_wall()) walls |= FlowFace::bit(axis, side);
             }
         }
 
-        template <typename T, Axis component = Axis::X>
+        template <typename T, Axis component>
         constexpr Boundary<T> extension() const {
             Boundary<T> rules{};
             const auto mode = [&](Axis axis, Side side) {
@@ -42,9 +67,7 @@ namespace pyro {
                 if constexpr (std::same_as<T, float>) return axis == component ? Extension::Odd : Extension::Even;
                 return Extension::Constrained;
             };
-            rules.extension = {mode(Axis::X, Side::Low), mode(Axis::X, Side::High),
-                               mode(Axis::Y, Side::Low), mode(Axis::Y, Side::High),
-                               mode(Axis::Z, Side::Low), mode(Axis::Z, Side::High)};
+            rules.extension = {mode(Axis::X, Side::Low), mode(Axis::X, Side::High), mode(Axis::Y, Side::Low), mode(Axis::Y, Side::High), mode(Axis::Z, Side::Low), mode(Axis::Z, Side::High)};
             if constexpr (velocity && std::same_as<T, float3>) {
                 rules.conditions[0].x_low = rules.conditions[0].x_high = {Condition::Dirichlet};
                 rules.conditions[1].y_low = rules.conditions[1].y_high = {Condition::Dirichlet};
@@ -65,8 +88,8 @@ namespace pyro {
         template <typename Domain, TraceDirection direction, typename Read>
         __device__ bool intersect(float3 start, float3& end, float t0, float t1, const Read& read, TraceResult& result) const {
             constexpr auto n = Domain::resolution;
-            float fraction = 2.f;
-            const auto test = [&]<Axis axis>(float a, float b, float length) {
+            float fraction   = 2.f;
+            const auto test  = [&]<Axis axis>(float a, float b, float length) {
                 if constexpr (!(static_cast<int>(axes) & (1 << static_cast<int>(axis)))) {
                     if (!((b <= 0.f && b < a) || (b >= length && b > a))) return;
                     const auto side = b <= 0.f ? Side::Low : Side::High;
@@ -76,7 +99,7 @@ namespace pyro {
                     }
                     const float lambda = ((side == Side::Low ? 0.f : length) - a) / (b - a);
                     if (lambda < fraction) {
-                        fraction = lambda;
+                        fraction    = lambda;
                         result.axis = axis;
                         result.side = side;
                     }
@@ -89,30 +112,26 @@ namespace pyro {
                 end = restrict_point<Domain>(end);
                 return false;
             }
-            auto p = restrict_point<Domain>({fmaf(fraction, end.x - start.x, start.x),
-                                             fmaf(fraction, end.y - start.y, start.y),
-                                             fmaf(fraction, end.z - start.z, start.z)});
+            auto p       = restrict_point<Domain>({fmaf(fraction, end.x - start.x, start.x), fmaf(fraction, end.y - start.y, start.y), fmaf(fraction, end.z - start.z, start.z)});
             auto& normal = result.axis == Axis::X ? p.x : result.axis == Axis::Y ? p.y : p.z;
-            normal = result.side == Side::Low ? 0.f : static_cast<float>(result.axis == Axis::X ? n.x : result.axis == Axis::Y ? n.y : n.z);
+            normal       = result.side == Side::Low ? 0.f : static_cast<float>(result.axis == Axis::X ? n.x : result.axis == Axis::Y ? n.y : n.z);
             result.point = p;
-            result.time = fmaf(fraction, t1 - t0, t0);
+            result.time  = fmaf(fraction, t1 - t0, t0);
             result.event = TraceEvent::Outflow;
             if constexpr (direction == TraceDirection::Backward) {
-                const auto v = read(p, result.time);
+                const auto v  = read(p, result.time);
                 const float u = result.axis == Axis::X ? v.x : result.axis == Axis::Y ? v.y : v.z;
                 if (result.side == Side::Low ? u > 0.f : u < 0.f) result.event = TraceEvent::Inflow;
             }
             return true;
         }
 
-        template <Axis component, bool vector = velocity, typename View, typename Inspect = std::nullptr_t>
-        __device__ auto load(View field, int3 index, const Inspect& inspect = nullptr) const {
-            using Lattice = typename View::Lattice;
-            using T = typename View::FieldType::Value;
+        template <Axis component, bool vector, typename View, typename Inspect>
+        __device__ auto load(View field, int3 index, const Inspect& inspect) const {
             unsigned reflected = 0;
-            const auto fold = [&]<Axis axis>() {
-                using Geometry = BoundaryAxis<Lattice, axis>;
-                int& i = Geometry::component(index);
+            const auto fold    = [&]<Axis axis>() {
+                using Geometry = BoundaryAxis<typename View::Lattice, axis>;
+                int& i         = Geometry::component(index);
                 if constexpr (Geometry::periodic) {
                     if (i < 0) i += Geometry::length;
                     if (i >= Geometry::length) i -= Geometry::length;
@@ -134,7 +153,7 @@ namespace pyro {
             fold.template operator()<Axis::Z>();
             if constexpr (!std::is_null_pointer_v<Inspect>) inspect(index);
             auto value = field.load(index);
-            if constexpr (vector && std::same_as<T, float3>) {
+            if constexpr (vector && std::same_as<typename View::FieldType::Value, float3>) {
                 if (reflected & 1u) value.x = -value.x;
                 if (reflected & 2u) value.y = -value.y;
                 if (reflected & 4u) value.z = -value.z;
@@ -144,21 +163,17 @@ namespace pyro {
             return value;
         }
 
-        template <Filter filter, Axis component, bool vector = velocity, typename View, typename Inspect = std::nullptr_t>
-        __device__ auto sample(View field, float3 point, const Inspect& inspect = nullptr) const {
-            using Lattice = typename View::Lattice;
-            using Scheme = Sampler<filter>;
-            constexpr auto n = Lattice::active_box.extent;
-            const auto p = Scheme::template grid_to_index<Lattice>(point);
-            const typename Scheme::Stencil stencil{p, n};
+        template <Filter filter, Axis component, bool vector, typename View, typename Inspect>
+        __device__ auto sample(View field, float3 point, const Inspect& inspect) const {
+            constexpr auto n = View::Lattice::active_box.extent;
+            const auto p     = Sampler<filter, true>::template grid_to_index<typename View::Lattice>(point);
+            const typename Sampler<filter, true>::Stencil stencil{p, n};
             if constexpr (std::is_null_pointer_v<Inspect>) {
                 if (stencil.interior(n)) return stencil.evaluate([&](int3 i) { return field.load(i); });
-                return stencil.evaluate([&](int3 i) { return load<component, vector>(field, i); });
+                return stencil.evaluate([&](int3 i) { return load<component, vector>(field, i, nullptr); });
             } else {
-                const auto active = [](float coordinate, int i) {
-                    return coordinate != floorf(coordinate) || coordinate == i;
-                };
-                const auto used = [&](int3 i) {
+                const auto active = [](float coordinate, int i) { return coordinate != floorf(coordinate) || coordinate == i; };
+                const auto used   = [&](int3 i) {
                     if constexpr (filter == Filter::Nearest) return true;
                     else return active(p.x, i.x) && active(p.y, i.y) && active(p.z, i.z);
                 };
@@ -169,16 +184,16 @@ namespace pyro {
                     });
                 }
                 return stencil.evaluate([&](int3 i) {
-                    return load<component, vector>(field, i, [&](int3 j) { if (used(i)) inspect(j); });
+                    return load<component, vector>(field, i, [&](int3 j) {
+                        if (used(i)) inspect(j);
+                    });
                 });
             }
         }
 
         template <Filter filter, typename View>
         __device__ float3 carrier(View field, float3 point) const {
-            return {sample<filter, Axis::X, true>(field.x, point),
-                    sample<filter, Axis::Y, true>(field.y, point),
-                    sample<filter, Axis::Z, true>(field.z, point)};
+            return {sample<filter, Axis::X, true>(field.x, point, nullptr), sample<filter, Axis::Y, true>(field.y, point, nullptr), sample<filter, Axis::Z, true>(field.z, point, nullptr)};
         }
 
         template <Axis component, typename Lattice, typename T>

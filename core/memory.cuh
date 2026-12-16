@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cuda/buffer>
 #include <cuda/memory_pool>
+#include <cuda/stream>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -60,25 +61,32 @@ namespace pyro {
 
     template <typename Format, int row_stride, int slice_stride, bool writable>
     struct LinearView {
-        using Element = typename Format::Element;
-        using Value   = typename Format::Value;
         static constexpr int stride_x = 1;
         static constexpr int stride_y = row_stride;
         static constexpr int stride_z = slice_stride;
 
-        std::conditional_t<writable, Element*, const Element*> data;
+        std::conditional_t<writable, typename Format::Element*, const typename Format::Element*> data;
 
         __host__ __device__ static constexpr int offset(int3 local) { return local.x + local.y * stride_y + local.z * stride_z; }
-        __device__ Value load(int index) const { return Format::decode(data[index]); }
-        __device__ Value load(int3 local) const { return load(offset(local)); }
-        __device__ void store(int index, Value value) const requires writable { data[index] = Format::encode(value); }
-        __device__ void store(int3 local, Value value) const requires writable { store(offset(local), value); }
+        __device__ typename Format::Value load(int index) const { return Format::decode(data[index]); }
+        __device__ typename Format::Value load(int3 local) const { return load(offset(local)); }
+
+        __device__ void store(int index, typename Format::Value value) const
+            requires writable
+        {
+            data[index] = Format::encode(value);
+        }
+
+        __device__ void store(int3 local, typename Format::Value value) const
+            requires writable
+        {
+            store(offset(local), value);
+        }
     };
 
-    template <typename Format, int nx, int ny, int nz, int alignment = 0, int anchor_x = 0>
+    template <typename Format, int nx, int ny, int nz, int alignment, int anchor_x>
     struct Linear {
         using Element = typename Format::Element;
-        using Value   = typename Format::Value;
 
         static constexpr int3 extent{nx, ny, nz};
         static constexpr int group_size            = alignment == 0 ? 1 : alignment / static_cast<int>(sizeof(Element));
@@ -108,18 +116,20 @@ namespace pyro {
     template <typename Format, bool writable>
     struct SurfaceView {
         using Element = typename Format::Element;
-        using Value   = typename Format::Value;
 
         cudaSurfaceObject_t surface;
 
-        __device__ Value load(int3 local) const { return Format::decode(surf3Dread<Element>(surface, local.x * static_cast<int>(sizeof(Element)), local.y, local.z)); }
-        __device__ void store(int3 local, Value value) const requires writable { surf3Dwrite(Format::encode(value), surface, local.x * static_cast<int>(sizeof(Element)), local.y, local.z); }
+        __device__ typename Format::Value load(int3 local) const { return Format::decode(surf3Dread<Element>(surface, local.x * static_cast<int>(sizeof(Element)), local.y, local.z)); }
+
+        __device__ void store(int3 local, typename Format::Value value) const
+            requires writable
+        {
+            surf3Dwrite(Format::encode(value), surface, local.x * static_cast<int>(sizeof(Element)), local.y, local.z);
+        }
     };
 
     template <typename Format>
     struct Array {
-        using Element   = typename Format::Element;
-        using Value     = typename Format::Value;
         using ReadView  = SurfaceView<Format, false>;
         using WriteView = SurfaceView<Format, true>;
 

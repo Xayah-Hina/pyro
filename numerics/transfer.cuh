@@ -11,20 +11,12 @@
 
 namespace pyro {
     namespace detail {
-        inline constexpr dim3 transfer_threads{32, 4, 2};
-
         template <typename Scheme, Axis axis, typename Read, typename Write, typename... BC>
         __global__ void transfer_field(Read src, Write dst, BC... bc) {
-            constexpr auto n = Write::Lattice::active_box.extent;
-            constexpr auto block = transfer_threads;
+            constexpr auto n    = Write::Lattice::active_box.extent;
             constexpr auto site = Write::Lattice::location;
-            const int i = blockIdx.x * block.x + threadIdx.x;
-            const int j = blockIdx.y * block.y + threadIdx.y;
-            const int k = blockIdx.z * block.z + threadIdx.z;
-            if constexpr (n.x % block.x != 0) if (i >= n.x) return;
-            if constexpr (n.y % block.y != 0) if (j >= n.y) return;
-            if constexpr (n.z % block.z != 0) if (k >= n.z) return;
-            const int3 index{i, j, k};
+            const int3 index    = Block3D<32, 4, 2>::index();
+            if (!Block3D<32, 4, 2>::contains(index, n)) return;
             if constexpr (std::same_as<typename Read::FieldType::Value, typename Write::FieldType::Value>) dst.store(index, Scheme::template at<site>(src, index, bc...));
             else dst.store(index, Scheme::template component<axis, site>(src, index, bc...));
         }
@@ -37,20 +29,14 @@ namespace pyro {
 
         template <Location source, Location destination, typename Read>
         __device__ static auto stencil(int3 index, const Read& read) {
-            return line<source, destination, Axis::Z>(index.z, [&](int k) {
-                return line<source, destination, Axis::Y>(index.y, [&](int j) {
-                    return line<source, destination, Axis::X>(index.x, [&](int i) { return read(int3{i, j, k}); });
-                });
-            });
+            return line<source, destination, Axis::Z>(index.z, [&](int k) { return line<source, destination, Axis::Y>(index.y, [&](int j) { return line<source, destination, Axis::X>(index.x, [&](int i) { return read(int3{i, j, k}); }); }); });
         }
 
         template <Location destination, typename View, typename... BC>
         __device__ static auto at(View field, int3 index, const BC&... bc) {
             if constexpr (std::is_void_v<typename View::Lattice>) {
-                return float3{component<Axis::X, destination>(field, index, bc...),
-                              component<Axis::Y, destination>(field, index, bc...),
-                              component<Axis::Z, destination>(field, index, bc...)};
-            } else return gather<destination>(field, index, bc...);
+                return float3{component<Axis::X, destination>(field, index, bc...), component<Axis::Y, destination>(field, index, bc...), component<Axis::Z, destination>(field, index, bc...)};
+            } else return gather<destination, false, Axis::X>(field, index, bc...);
         }
 
         template <Axis axis, Location destination, typename View, typename... BC>
@@ -63,13 +49,13 @@ namespace pyro {
             } else return gather<destination, true, axis>(field, index, bc...);
         }
 
-        template <typename Read, typename Write, typename... BC>
+        template <detail::ReadableField Read, detail::WritableField Write, typename... BC>
             requires detail::SameGrid<Read, Write> && std::same_as<typename Read::FieldType::Value, typename Write::FieldType::Value>
         static void apply(Read src, Write dst, cuda::stream_ref stream, const BC&... bc) {
             const auto launch = [&]<Axis axis>(auto target) {
-                constexpr auto n = decltype(target)::Lattice::active_box.extent;
-                constexpr auto block = detail::transfer_threads;
-                constexpr dim3 blocks{(n.x + block.x - 1) / block.x, (n.y + block.y - 1) / block.y, (n.z + block.z - 1) / block.z};
+                constexpr auto n      = decltype(target)::Lattice::active_box.extent;
+                constexpr auto block  = Block3D<32, 4, 2>::threads;
+                constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
                 detail::transfer_field<Transfer, axis><<<blocks, block, 0, stream.get()>>>(src, target, bc...);
             };
             if constexpr (std::is_void_v<typename Write::Lattice>) {
@@ -91,63 +77,59 @@ namespace pyro {
             if constexpr (!shifted<source, destination, axis>) {
                 return read(index);
             } else {
-                using Value = decltype(read(index));
-                constexpr int channels = sizeof(Value) / sizeof(float);
-                using Components = cuda::std::array<float, channels>;
-                const int i = index + first<source, axis>;
-                const auto left  = cuda::std::bit_cast<Components>(read(i + radius - 1));
-                const auto right = cuda::std::bit_cast<Components>(read(i + radius));
+                constexpr int channels = sizeof(read(index)) / sizeof(float);
+                using Components       = cuda::std::array<float, channels>;
+                const int i            = index + first<source, axis>;
+                const auto left        = cuda::std::bit_cast<Components>(read(i + radius - 1));
+                const auto right       = cuda::std::bit_cast<Components>(read(i + radius));
                 Components result;
                 if constexpr (accuracy == 2) {
-                    #pragma unroll
+#pragma unroll
                     for (int c = 0; c < channels; ++c) result[c] = .5f * (left[c] + right[c]);
                 } else {
                     const auto far_left  = cuda::std::bit_cast<Components>(read(i));
                     const auto far_right = cuda::std::bit_cast<Components>(read(i + 3));
-                    #pragma unroll
+#pragma unroll
                     for (int c = 0; c < channels; ++c) result[c] = (9.f * (left[c] + right[c]) - (far_left[c] + far_right[c])) * .0625f;
                 }
-                return cuda::std::bit_cast<Value>(result);
+                return cuda::std::bit_cast<decltype(read(index))>(result);
             }
         }
 
-        template <Location destination, bool single = false, Axis axis = Axis::X, typename View, typename... BC>
+        template <Location destination, bool single, Axis axis, typename View, typename... BC>
         __device__ static auto gather(View field, int3 index, const BC&... bc) {
-            using Lattice = typename View::Lattice;
-            using Geometry = FieldAxis<Lattice, axis>;
+            using Lattice         = typename View::Lattice;
             constexpr auto source = Lattice::location;
-            const auto select = [](auto value) {
-                if constexpr (single) return Geometry::component(value);
+            const auto select     = [](auto value) {
+                if constexpr (single) return FieldAxis<Lattice, axis>::component(value);
                 else return value;
             };
 
             if constexpr (sizeof...(BC) != 0) {
                 const auto inside = [&]<Axis a>() {
                     using Direction = FieldAxis<Lattice, a>;
-                    const int i = Direction::component(index);
+                    const int i     = Direction::component(index);
                     if constexpr (shifted<source, destination, a>) return i + first<source, a> >= 0 && i + first<source, a> + accuracy <= Direction::count;
                     else return static_cast<unsigned>(i) < Direction::count;
                 };
                 if (!inside.template operator()<Axis::X>() || !inside.template operator()<Axis::Y>() || !inside.template operator()<Axis::Z>()) {
-                    const auto extended = [&](const auto& boundary, const auto& values) {
-                        return stencil<source, destination>(index, [&](int3 p) { return select(boundary.load(field, p, values)); });
-                    };
+                    const auto extended = [&](const auto& boundary, const auto& values) { return stencil<source, destination>(index, [&](int3 p) { return select(boundary.load(field, p, values)); }); };
                     return extended(bc...);
                 }
             }
 
-            if constexpr (requires { field.x; }) {
-                if constexpr (single) return at<destination>(Geometry::component(field), index);
+            if constexpr (requires { View::FieldType::vector_layout; } && !View::FieldType::is_packed) {
+                if constexpr (single) return at<destination>(FieldAxis<Lattice, axis>::component(field), index);
                 else return float3{at<destination>(field.x, index), at<destination>(field.y, index), at<destination>(field.z, index)};
             } else if constexpr (Lattice::layout != Storage::Array) {
                 const auto view = [&] {
-                    if constexpr (requires { field.packed; }) return field.packed;
+                    if constexpr (View::FieldType::is_packed) return field.packed;
                     else return field;
                 }();
                 const int base = view.offset(index);
                 return stencil<source, destination>({}, [&](int3 delta) {
                     const auto value = view.memory.load(base + delta.x + delta.y * Lattice::Memory::stride_y + delta.z * Lattice::Memory::stride_z);
-                    if constexpr (requires { field.packed; }) return select(float3{value.x, value.y, value.z});
+                    if constexpr (View::FieldType::is_packed) return select(float3{value.x, value.y, value.z});
                     else return value;
                 });
             } else return stencil<source, destination>(index, [&](int3 p) { return select(field.load(p)); });

@@ -4,14 +4,53 @@
 #include <concepts>
 #include <cuda/memory_pool>
 #include <cuda/stream>
+#include <optional>
 
 namespace pyro {
+    namespace detail {
+        inline constexpr int intermediate_slot = 2;
+        inline constexpr int split_slot        = 3;
+    }
+
+    template <typename FieldType, bool staged>
+    struct FieldSlots {
+        static constexpr bool stage_coupled = staged;
+
+        FieldType* slots;
+        std::optional<FieldType> middle, half;
+
+        FieldSlots(FieldType (&fields)[2], bool multi, cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            : slots(fields) {
+            if constexpr (staged)
+                if (multi) middle.emplace(stream, pool);
+        }
+
+        FieldType& operator[](int i) { return i == detail::intermediate_slot ? *middle : slots[i]; }
+        const FieldType& operator[](int i) const { return i == detail::intermediate_slot ? *middle : slots[i]; }
+    };
+
+    template <typename Slots>
+    concept ManagedField = requires { Slots::stage_coupled; };
+
+    template <typename Slots>
+    concept StageField = ManagedField<Slots> && Slots::stage_coupled;
+
+    namespace detail {
+        template <typename Slots>
+        auto transport_input(const Slots& fields, int current, int stage) {
+            const int slot = StageField<Slots> ? stage : current;
+            if constexpr (ManagedField<Slots>)
+                if (slot == current && fields.half) return fields.half->read_view();
+            return fields[slot].read_view();
+        }
+    }
+
     template <typename Faces>
         requires (Faces::vector_layout == VectorLayout::MAC)
     struct MacState {
-        using Domain = typename Faces::Domain;
-        using Velocity = Faces;
-        using FaceVelocity = Faces;
+        using Domain                   = typename Faces::Domain;
+        using Velocity                 = Faces;
+        using FaceVelocity             = Faces;
         static constexpr auto periodic = Faces::periodic;
 
         Faces face[2];
@@ -22,12 +61,11 @@ namespace pyro {
     };
 
     template <typename Cells, typename Faces>
-        requires (Cells::vector_layout == VectorLayout::Cell && Faces::vector_layout == VectorLayout::MAC)
-              && std::same_as<typename Cells::Domain, typename Faces::Domain> && (Cells::periodic == Faces::periodic)
+        requires (Cells::vector_layout == VectorLayout::Cell && Faces::vector_layout == VectorLayout::MAC) && std::same_as<typename Cells::Domain, typename Faces::Domain> && (Cells::periodic == Faces::periodic)
     struct CellState {
-        using Domain = typename Cells::Domain;
-        using Velocity = Cells;
-        using FaceVelocity = Faces;
+        using Domain                   = typename Cells::Domain;
+        using Velocity                 = Cells;
+        using FaceVelocity             = Faces;
         static constexpr auto periodic = Faces::periodic;
 
         Cells cell[2];
