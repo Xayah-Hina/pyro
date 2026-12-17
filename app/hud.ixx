@@ -8,7 +8,7 @@ export module app.hud;
 import std;
 import vulkan;
 import app.device;
-import app.volume;
+import app.solver;
 
 export namespace pyro::app {
     struct Hud {

@@ -20,77 +20,80 @@ set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ============================================================================
-# Shared CUDA implementation
+# CUDA solver
 # ============================================================================
 find_package(CUDAToolkit 13 REQUIRED)
-add_library(pyro_core STATIC)
-target_sources(pyro_core PRIVATE
-        core/types.cuh
-        core/memory.cuh
-        core/memory.cu
-        core/reduction.cuh
-        core/timing.cuh
-        grid/types.cuh
-        grid/control_volume.cuh
-        grid/grid.cuh
-        grid/presets.cuh
-        grid/field.cuh
-        grid/vector_field.cuh
-        grid/boundary.cuh
-        grid/boundary.cu
-        numerics/types.cuh
-        numerics/interpolation.cuh
-        numerics/sampling.cuh
-        numerics/difference.cuh
-        numerics/operators.cuh
-        numerics/transfer.cuh
-        numerics/intergrid.cuh
-        numerics/reconstruction.cuh
-        numerics/trajectory.cuh
-        numerics/linear_solver.cuh
-        numerics/helmholtz.cuh
-        numerics/poisson.cuh
-        numerics/relaxation.cuh
-        numerics/mean.cuh
-        numerics/krylov.cuh
-        numerics/multigrid.cuh
-        fluid/types.cuh
-        fluid/flow_boundary.cuh
-        fluid/advection_boundary.cuh
-        fluid/advection.cuh
-        fluid/source.cuh
-        fluid/flux.cuh
-        fluid/momentum.cuh
-        fluid/time_step.cuh
-        fluid/diffusion.cuh
-        fluid/integration.cuh
-        fluid/force.cuh
-        fluid/buoyancy.cuh
-        fluid/dissipation.cuh
-        fluid/confinement.cuh
-        fluid/projection_boundary.cuh
-        fluid/projection.cuh
-        fluid/execution_status.cuh
-        fluid/step_workspace.cuh
-        fluid/state.cuh
-        fluid/step.cuh
-        fluid/diagnostics.cuh)
-target_link_libraries(pyro_core PUBLIC CUDA::cudart)
 
 add_library(pyro_solver STATIC
+        solver/core/types.cuh
+        solver/core/block.cuh
+        solver/core/memory.cuh
+        solver/core/memory.cu
+        solver/core/reduction.cuh
+        solver/core/timing.cuh
+
+        solver/grid/types.cuh
+        solver/grid/grid.cuh
+        solver/grid/presets.cuh
+        solver/grid/field.cuh
+        solver/grid/vector_field.cuh
+        solver/grid/control_volume.cuh
+        solver/grid/boundary.cuh
+        solver/grid/boundary.cu
+
+        solver/numerics/types.cuh
+        solver/numerics/interpolation.cuh
+        solver/numerics/sampling.cuh
+        solver/numerics/transfer.cuh
+        solver/numerics/reconstruction.cuh
+        solver/numerics/difference.cuh
+        solver/numerics/differential_operators.cuh
+
+        solver/numerics/linear/solve_control.cuh
+        solver/numerics/linear/poisson.cuh
+        solver/numerics/linear/helmholtz.cuh
+        solver/numerics/linear/mean.cuh
+        solver/numerics/linear/relaxation.cuh
+        solver/numerics/linear/intergrid.cuh
+        solver/numerics/linear/multigrid.cuh
+        solver/numerics/linear/krylov.cuh
+
+        solver/fluid/types.cuh
+        solver/fluid/state.cuh
+        solver/fluid/integration.cuh
+        solver/fluid/flow_boundary.cuh
+        solver/fluid/trajectory.cuh
+        solver/fluid/advection_boundary.cuh
+        solver/fluid/advection.cuh
+        solver/fluid/flux.cuh
+        solver/fluid/projection_boundary.cuh
+        solver/fluid/projection.cuh
+        solver/fluid/diffusion.cuh
+        solver/fluid/source_region.cuh
+        solver/fluid/source.cuh
+        solver/fluid/force.cuh
+        solver/fluid/buoyancy.cuh
+        solver/fluid/confinement.cuh
+
+        solver/step.cuh
+        solver/time_step.cuh
+        solver/execution_status.cuh
+        solver/diagnostics.cuh
         solver/config.cuh
         solver/specializations.cuh
+        solver/initialization.cuh
         solver/simulation.cuh
         solver/simulation.cu)
-target_link_libraries(pyro_solver PUBLIC pyro_core)
+target_include_directories(pyro_solver PUBLIC "${PROJECT_SOURCE_DIR}")
+target_link_libraries(pyro_solver PUBLIC CUDA::cudart)
 set_source_files_properties(solver/simulation.cu PROPERTIES COMPILE_OPTIONS --split-compile=12)
 
 if (WIN32)
-    target_compile_options(pyro_core PUBLIC
+    target_compile_options(pyro_solver PUBLIC
             "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/Zc:preprocessor>"
             "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor;-Xcompiler=/bigobj>"
     )
-    target_compile_definitions(pyro_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(pyro_solver PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     configure_file("${CUDAToolkit_BIN_DIR}/x64/cudart64_${CUDAToolkit_VERSION_MAJOR}.dll" "${PROJECT_BINARY_DIR}" COPYONLY)
 endif ()
 
@@ -100,37 +103,36 @@ endif ()
 option(PYRO_BUILD_APP "Build the Windows USD reader and visualization" ${WIN32})
 if (WIN32 AND PYRO_BUILD_APP)
     include(cmake/openusd.cmake)
-    add_library(pyro_usd STATIC usd/scene.cpp)
-    target_sources(pyro_usd PUBLIC FILE_SET CXX_MODULES FILES usd/scene.ixx)
-    target_compile_options(pyro_usd PRIVATE /permissive- /Zc:preprocessor)
-    target_compile_definitions(pyro_usd PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_link_libraries(pyro_usd PRIVATE OpenUSD::Core)
+
+    add_library(app_scene STATIC app/scene.cpp)
+    target_sources(app_scene PUBLIC FILE_SET CXX_MODULES FILES app/scene.ixx)
+    target_include_directories(app_scene PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_compile_options(app_scene PRIVATE /permissive- /Zc:preprocessor)
+    target_compile_definitions(app_scene PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(app_scene PRIVATE OpenUSD::Core)
 
     find_package(Vulkan 1.4 REQUIRED)
     find_program(SLANGC slangc REQUIRED HINTS "$ENV{VULKAN_SDK}/Bin")
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
     add_library(vulkan_module STATIC)
     target_sources(vulkan_module PUBLIC FILE_SET CXX_MODULES
             BASE_DIRS "${Vulkan_INCLUDE_DIR}/vulkan"
             FILES "${Vulkan_INCLUDE_DIR}/vulkan/vulkan.cppm")
-    target_compile_definitions(vulkan_module PUBLIC VK_USE_PLATFORM_WIN32_KHR WIN32_LEAN_AND_MEAN NOMINMAX
+    target_compile_definitions(vulkan_module PRIVATE VK_USE_PLATFORM_WIN32_KHR WIN32_LEAN_AND_MEAN NOMINMAX
             VULKAN_HPP_NO_STRUCT_CONSTRUCTORS VULKAN_HPP_CXX_MODULE_EXPERIMENTAL_WARNING)
-    target_compile_options(vulkan_module PUBLIC /permissive- /Zc:preprocessor)
+    target_compile_options(vulkan_module PRIVATE /permissive- /Zc:preprocessor)
     target_link_libraries(vulkan_module PUBLIC Vulkan::Vulkan)
 
-    add_library(app_cuda STATIC
+    add_library(pyro_app STATIC
             app/cuda_volume.cuh
             app/cuda_volume.cu)
-    target_link_libraries(app_cuda PRIVATE pyro_core)
-
-    add_library(app_common STATIC)
-    target_sources(app_common PUBLIC FILE_SET CXX_MODULES FILES
+    target_sources(pyro_app PUBLIC FILE_SET CXX_MODULES FILES
+            app/solver.ixx
             app/device.ixx
             app/volume.ixx
             app/renderer.ixx)
-    target_link_libraries(app_common PUBLIC vulkan_module pyro_solver pyro_usd PRIVATE app_cuda)
-    set_target_properties(vulkan_module pyro_usd app_cuda app_common PROPERTIES
+    target_link_libraries(pyro_app PUBLIC pyro_solver app_scene vulkan_module)
+    set_target_properties(vulkan_module app_scene pyro_app PROPERTIES
             ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/app")
 
     function(add_compute_shader target source entry)
@@ -142,16 +144,16 @@ if (WIN32 AND PYRO_BUILD_APP)
         target_sources(${target} PRIVATE "${output}")
     endfunction()
 
-    add_compute_shader(app_common app/shaders/volume.slang light)
-    add_compute_shader(app_common app/shaders/volume.slang volume)
+    add_compute_shader(pyro_app app/shaders/volume.slang light)
+    add_compute_shader(pyro_app app/shaders/volume.slang volume)
 
     add_executable(headless app/headless.cpp)
-    target_link_libraries(headless PRIVATE app_common windowscodecs ole32)
+    target_link_libraries(headless PRIVATE pyro_app windowscodecs ole32)
 
     add_executable(editor WIN32 app/editor.cpp)
     add_compute_shader(editor app/shaders/hud.slang hud)
     target_sources(editor PRIVATE FILE_SET CXX_MODULES FILES app/hud.ixx)
     target_compile_definitions(editor PRIVATE UNICODE _UNICODE)
-    target_link_libraries(editor PRIVATE app_common user32 dwrite dwmapi gdi32)
+    target_link_libraries(editor PRIVATE pyro_app user32 dwrite dwmapi gdi32)
     target_link_options(editor PRIVATE /ENTRY:wmainCRTStartup)
 endif ()

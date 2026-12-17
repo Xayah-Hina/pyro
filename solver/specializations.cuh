@@ -1,8 +1,8 @@
 #ifndef PYRO_SOLVER_SPECIALIZATIONS_CUH
 #define PYRO_SOLVER_SPECIALIZATIONS_CUH
-#include "../fluid/step.cuh"
-#include "../grid/presets.cuh"
 #include "config.cuh"
+#include "solver/grid/presets.cuh"
+#include "step.cuh"
 #include <tuple>
 
 namespace pyro::compiled {

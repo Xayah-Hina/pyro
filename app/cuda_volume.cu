@@ -1,10 +1,11 @@
-#include "../numerics/transfer.cuh"
 #include "cuda_volume.cuh"
+#include "solver/core/block.cuh"
+#include "solver/numerics/transfer.cuh"
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <stdexcept>
 
-namespace pyro {
+namespace pyro::app {
     namespace {
         void check(cudaError_t status) {
             if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));

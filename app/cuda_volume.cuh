@@ -1,8 +1,8 @@
 #ifndef PYRO_APP_CUDA_VOLUME_CUH
 #define PYRO_APP_CUDA_VOLUME_CUH
-#include "../solver/simulation.cuh"
+#include "solver/simulation.cuh"
 
-namespace pyro {
+namespace pyro::app {
     struct CudaVolume {
         cudaExternalMemory_t memory{};
         cudaExternalSemaphore_t semaphore{};

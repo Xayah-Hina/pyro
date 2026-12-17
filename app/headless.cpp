@@ -4,14 +4,15 @@
 
 import std;
 import vulkan;
-import pyro.scene;
+import app.scene;
+import app.solver;
 import app.device;
 import app.volume;
 import app.renderer;
 
 namespace pyro::app {
     struct Headless {
-        static void run(Simulation& simulation, const usd::ViewConfig& settings, const wchar_t* path) {
+        static void run(Simulation& simulation, const ViewConfig& settings, const wchar_t* path) {
             Device device(simulation.uuid, false);
             Volume volume(device, simulation, settings.field, settings.channel, false);
             constexpr vk::Extent2D extent{1280, 720};
@@ -83,7 +84,7 @@ namespace pyro::app {
 
 int wmain(int argc, wchar_t** argv) try {
     if (argc < 2 || argc > 3) throw std::runtime_error("Usage: headless scene.usda [output.png]");
-    const auto scene = pyro::usd::Scene::read(argv[1]);
+    const auto scene = pyro::app::Scene::read(argv[1]);
     pyro::Simulation::run(scene.simulation, false, [&](auto& simulation) { pyro::app::Headless::run(simulation, scene.view, argc == 3 ? argv[2] : nullptr); });
     return 0;
 } catch (const std::exception& error) {

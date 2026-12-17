@@ -7,13 +7,7 @@ export module app.volume;
 import std;
 import vulkan;
 import app.device;
-
-export namespace pyro {
-    using ::pyro::DomainGeometry;
-    using ::pyro::Metrics;
-    using ::pyro::Simulation;
-    using ::pyro::VectorLayout;
-}
+import app.solver;
 
 export namespace pyro::app {
     struct Volume {

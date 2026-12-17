@@ -1,11 +1,15 @@
-#include "../fluid/buoyancy.cuh"
-#include "../fluid/confinement.cuh"
-#include "../fluid/diffusion.cuh"
-#include "../fluid/momentum.cuh"
-#include "../fluid/step.cuh"
-#include "../fluid/time_step.cuh"
+#include "initialization.cuh"
 #include "simulation.cuh"
+#include "solver/fluid/buoyancy.cuh"
+#include "solver/fluid/confinement.cuh"
+#include "solver/fluid/diffusion.cuh"
+#include "solver/fluid/flux.cuh"
+#include "solver/fluid/source.cuh"
+#include "solver/grid/field.cuh"
+#include "solver/numerics/linear/solve_control.cuh"
 #include "specializations.cuh"
+#include "step.cuh"
+#include "time_step.cuh"
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -23,9 +27,6 @@ namespace pyro {
             const bool found = [&]<std::size_t... i>(std::index_sequence<i...>) { return ((specs[i] == value && (bind.template operator()<i>(), true)) || ...); }(std::make_index_sequence<n>{});
             if (!found) throw std::runtime_error("No compiled configuration for " + name);
         }
-
-        template <typename F>
-        constexpr int channels = sizeof(typename F::Value) / sizeof(float);
 
         template <typename F>
         constexpr Precision precision = sizeof(typename F::Format::Element) == sizeof(typename F::Value) ? Precision::Single : Precision::Half;
@@ -50,67 +51,6 @@ namespace pyro {
                 },
                 name);
         }
-
-        struct AnalyticRegion {
-            float3 center, radii;
-            float width;
-
-            template <Shape shape, Falloff profile>
-            __host__ __device__ auto make() const {
-                if constexpr (shape == Shape::Sphere) return Sphere<profile>{center, radii.x, width};
-                else if constexpr (shape == Shape::Box) return Box<profile>{center, radii, width};
-                else if constexpr (shape == Shape::CylinderX) return Cylinder<profile, Axis::X>{center, radii.y, radii.x, width};
-                else if constexpr (shape == Shape::CylinderY) return Cylinder<profile, Axis::Y>{center, radii.x, radii.y, width};
-                else if constexpr (shape == Shape::CylinderZ) return Cylinder<profile, Axis::Z>{center, radii.x, radii.z, width};
-            }
-
-            template <Falloff profile>
-            __device__ float evaluate(Shape shape, float3 point) const {
-                if (shape == Shape::Sphere) return make<Shape::Sphere, profile>()(point);
-                if (shape == Shape::Box) return make<Shape::Box, profile>()(point);
-                if (shape == Shape::CylinderX) return make<Shape::CylinderX, profile>()(point);
-                if (shape == Shape::CylinderY) return make<Shape::CylinderY, profile>()(point);
-                return make<Shape::CylinderZ, profile>()(point);
-            }
-        };
-
-        struct InitialData {
-            float4 value;
-            const float* samples;
-            int stride, offset;
-            Shape shape;
-            Falloff falloff;
-            AnalyticRegion region;
-            const float* mask;
-
-            template <typename Write>
-            __device__ static void run(int3 p, Write dst, InitialData data) {
-                constexpr auto n = Write::Lattice::active_box.extent;
-                const int index  = (p.z * n.y + p.y) * n.x + p.x;
-                float scale      = 1.f;
-                if (data.shape == Shape::Mask) {
-                    scale = detail::source_value<typename Write::Lattice>(typename Field<typename Write::Lattice::Domain, FP32, Location::Cell, Storage::Linear, NoGhost>::ReadView{{data.mask}}, p);
-                } else if (data.shape != Shape::Uniform) {
-                    const auto pos = Write::Lattice::Domain::template index_to_world<Write::Lattice::location>(p);
-                    if (data.falloff == Falloff::Hard) scale = data.region.evaluate<Falloff::Hard>(data.shape, pos);
-                    else if (data.falloff == Falloff::Linear) scale = data.region.evaluate<Falloff::Linear>(data.shape, pos);
-                    else scale = data.region.evaluate<Falloff::Smoothstep>(data.shape, pos);
-                }
-                const auto load = [&](int i, float v) { return scale * (data.samples ? data.samples[data.offset + data.stride * index + i] : v); };
-                const auto a    = data.value;
-                if constexpr (std::same_as<typename Write::FieldType::Value, float>) dst.store(p, load(0, a.x));
-                else if constexpr (std::same_as<typename Write::FieldType::Value, float2>) dst.store(p, {load(0, a.x), load(1, a.y)});
-                else if constexpr (std::same_as<typename Write::FieldType::Value, float3>) dst.store(p, {load(0, a.x), load(1, a.y), load(2, a.z)});
-                else dst.store(p, {load(0, a.x), load(1, a.y), load(2, a.z), load(3, a.w)});
-            }
-        };
-
-        struct CopyField {
-            template <typename Read, typename Write>
-            __device__ static void run(int3 p, Read src, Write dst) {
-                dst.store(p, src.load(p));
-            }
-        };
 
         template <typename Slots>
         struct FieldState {
@@ -215,7 +155,7 @@ namespace pyro {
             std::optional<typename Advance::Faces> coefficients;
             std::optional<Confinement<VorticityStorage::Cached>> confinement;
             std::vector<std::unique_ptr<void, void (*)(void*)>> resources;
-            std::vector<std::optional<Cell>> masks;
+            Initialization<Cell> initialization{config.geometry, stream, pool};
             std::optional<SimulationProfile> profile;
             Timeline timeline{config.time};
             BoundaryValues<float> values{};
@@ -228,58 +168,6 @@ namespace pyro {
             T& hold(Args&&... args) {
                 std::unique_ptr<void, void (*)(void*)> item(new T(std::forward<Args>(args)...), [](void* p) { delete static_cast<T*>(p); });
                 return *static_cast<T*>(resources.emplace_back(std::move(item)).get());
-            }
-
-            template <typename F, typename Data>
-            void initialize(F& dst, const Data& data) {
-                constexpr bool split = std::is_void_v<typename F::WriteView::Lattice>;
-                InitialData init{.stride = split ? 1 : channels<F>, .shape = Shape::Uniform};
-                const std::vector<float>* samples = nullptr;
-                if constexpr (std::same_as<Data, InitialConfig>) {
-                    samples           = std::get_if<std::vector<float>>(&data);
-                    const auto* value = std::get_if<std::array<float, 4>>(&data);
-                    if (const auto* masked = std::get_if<GeometricInitial>(&data)) {
-                        value         = &masked->value;
-                        const auto& g = config.geometry[masked->geometry];
-                        init.shape    = g.shape;
-                        init.falloff  = g.falloff;
-                        if (g.shape == Shape::Mask) init.mask = masks[masked->geometry]->read_view().memory.data;
-                        else init.region = {vector3(g.center.at(0)), vector3(g.radii.at(0)), g.width.at(0)};
-                    }
-                    if (value) std::memcpy(&init.value, value->data(), sizeof(init.value));
-                } else if constexpr (std::same_as<Data, float>) init.value.x = data;
-                else samples = &data;
-
-                cuda::buffer<float, cuda::mr::device_accessible> buffer(stream, pool.as_ref());
-                if (samples) {
-                    constexpr auto count = [] {
-                        if constexpr (split) return F::X::active_box.size() + F::Y::active_box.size() + F::Z::active_box.size();
-                        else return F::WriteView::Lattice::active_box.size() * channels<F>;
-                    }();
-                    if (samples->size() != count) throw std::runtime_error("Incorrect field sample count");
-                    buffer      = cuda::make_buffer<float>(stream, pool.as_ref(), count, cuda::no_init);
-                    auto status = cudaMemcpyAsync(buffer.data(), samples->data(), sizeof(float) * count, cudaMemcpyHostToDevice, stream.get());
-                    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-                    init.samples = buffer.data();
-                }
-                if constexpr (split) {
-                    ControlVolume<typename F::X>::template launch<InitialData>(stream, dst.x.write_view(), init);
-                    init.offset += int(F::X::active_box.size());
-                    init.value.x = init.value.y;
-                    ControlVolume<typename F::Y>::template launch<InitialData>(stream, dst.y.write_view(), init);
-                    init.offset += int(F::Y::active_box.size());
-                    init.value.x = init.value.z;
-                    ControlVolume<typename F::Z>::template launch<InitialData>(stream, dst.z.write_view(), init);
-                } else ControlVolume<typename F::WriteView::Lattice>::template launch<InitialData>(stream, dst.write_view(), init);
-            }
-
-            template <Shape shape, Falloff falloff>
-            auto region(unsigned id, double time) {
-                if constexpr (shape == Shape::Mask) return masks[id]->read_view();
-                else {
-                    const auto& g = config.geometry[id];
-                    return AnalyticRegion{vector3(g.center.at(time)), vector3(g.radii.at(time)), g.width.at(time)}.make<shape, falloff>();
-                }
             }
 
             void bind_pressure() {
@@ -315,9 +203,9 @@ namespace pyro {
                                 else {
                                     auto& beta       = coefficients.emplace(stream, pool);
                                     const auto& data = std::get<FaceCoefficients>(cfg.coefficient);
-                                    initialize(beta.x, data[0]);
-                                    initialize(beta.y, data[1]);
-                                    initialize(beta.z, data[2]);
+                                    initialization.apply(beta.x, data[0]);
+                                    initialization.apply(beta.y, data[1]);
+                                    initialization.apply(beta.z, data[2]);
                                     return typename Advance::PressureType::Operator(bc, beta.read_view());
                                 }
                             }();
@@ -329,7 +217,7 @@ namespace pyro {
                         }
                     },
                     "pressure solver");
-                if (cfg.initial_projection.value_or(cfg.guess) == InitialGuess::Existing) initialize(step.pressure.phi, cfg.potential);
+                if (cfg.initial_projection.value_or(cfg.guess) == InitialGuess::Existing) initialization.apply(step.pressure.phi, cfg.potential);
             }
 
             void bind_velocity(const FlowConditions& conditions) {
@@ -413,7 +301,7 @@ namespace pyro {
                                 },
                                 b.heat_lift, b.smoke_weight, b.up);
                             const auto attach = [&]<typename... Slots>(FieldState<Slots>&... input) {
-                                if constexpr (((Slots::Field::location == Location::Cell && channels<typename Slots::Field> == 1) && ...)) {
+                                if constexpr (((Slots::Field::location == Location::Cell && field_channels<typename Slots::Field> == 1) && ...)) {
                                     auto term   = lift.bind(input.fields...);
                                     auto& force = hold<decltype(term)>(std::move(term));
                                     if (curl && config.confinement->phase == b.phase) {
@@ -434,11 +322,11 @@ namespace pyro {
                         compiled::Velocity<Advance>::drives, compiled::Drive{g.shape, g.falloff, drive.mode, drive.samples.has_value()},
                         [&]<std::size_t i> {
                             static constexpr auto spec = compiled::Velocity<Advance>::drives[i];
-                            auto mask                  = region<spec.shape, spec.falloff>(drive.geometry, 0.);
+                            auto mask                  = initialization.template region<spec.shape, spec.falloff>(drive.geometry, 0.);
                             std::conditional_t<spec.discrete, typename Cells::ReadView, float3> input{};
                             if constexpr (spec.discrete) {
                                 auto& data = hold<Cells>(stream, pool);
-                                initialize(data, *drive.samples);
+                                initialization.apply(data, *drive.samples);
                                 input = data.read_view();
                             }
                             auto& term = hold<VelocitySource<spec.mode, decltype(input), decltype(mask)>>(input, mask, drive.rate.at(0));
@@ -447,7 +335,7 @@ namespace pyro {
                                 [this, &term, &drive](double t) {
                                     constexpr auto s = compiled::Velocity<Advance>::drives[i];
                                     if constexpr (!s.discrete) term.value = vector3(drive.value.at(t));
-                                    if constexpr (s.shape != Shape::Mask) term.mask = region<s.shape, s.falloff>(drive.geometry, t);
+                                    if constexpr (s.shape != Shape::Mask) term.mask = initialization.template region<s.shape, s.falloff>(drive.geometry, t);
                                     term.rate = drive.rate.at(t);
                                 },
                                 drive.value, drive.rate, g.center, g.radii, g.width);
@@ -465,7 +353,7 @@ namespace pyro {
                     const auto* trace = std::get_if<CharacteristicConfig>(&cfg.transport);
                     const auto* flux  = std::get_if<FluxConfig>(&cfg.transport);
                     const bool found  = match_type<typename compiled::Fields<Advance>::Types>([&]<typename Slots> {
-                        if (cfg.site != Slots::Field::location || cfg.storage != Slots::Field::layout || cfg.precision != precision<typename Slots::Field> || cfg.channels != channels<typename Slots::Field>) return false;
+                        if (cfg.site != Slots::Field::location || cfg.storage != Slots::Field::layout || cfg.precision != precision<typename Slots::Field> || cfg.channels != field_channels<typename Slots::Field>) return false;
                         if ((flux && flux->coupled) != Slots::stage_coupled) return false;
                         const auto supports = [](const auto& methods, const auto& value) { return std::find(methods.begin(), methods.end(), value) != methods.end(); };
                         if (trace && !supports(compiled::Transport<Advance, Slots>::characteristic, *trace)) return false;
@@ -488,11 +376,11 @@ namespace pyro {
                         self(self, *other);
                         std::visit(
                             [this]<typename Dst, typename Src>(FieldState<Dst>& dst, const FieldState<Src>& src) {
-                                if constexpr (Src::Field::location == Dst::Field::location && channels<typename Src::Field> == channels<typename Dst::Field>) ControlVolume<typename Dst::Field>::template launch<CopyField>(stream, src.fields[0].read_view(), dst.fields[0].write_view());
+                                if constexpr (Src::Field::location == Dst::Field::location && field_channels<typename Src::Field> == field_channels<typename Dst::Field>) ControlVolume<typename Dst::Field>::template launch<detail::CopyField>(stream, src.fields[0].read_view(), dst.fields[0].write_view());
                                 else throw std::runtime_error("Initial field requires matching location and channel count");
                             },
                             fields[id], fields[*other]);
-                    } else std::visit([&](auto& field) { initialize(field.fields[0], initial); }, fields[id]);
+                    } else std::visit([&](auto& field) { initialization.apply(field.fields[0], initial); }, fields[id]);
                     status[id] = Visit::Ready;
                 };
                 for (unsigned i = 0; i < fields.size(); ++i) initialize_field(initialize_field, i);
@@ -521,7 +409,7 @@ namespace pyro {
                 output.name     = cfg.name;
                 output.read     = [this, &slots] {
                     const auto read = slots[state.current].read_view();
-                    FieldView view{.lower = Slots::Field::GhostLayers::lower, .site = Slots::Field::location, .precision = precision<typename Slots::Field>, .storage = Slots::Field::layout, .channels = channels<typename Slots::Field>};
+                    FieldView view{.lower = Slots::Field::GhostLayers::lower, .site = Slots::Field::location, .precision = precision<typename Slots::Field>, .storage = Slots::Field::layout, .channels = field_channels<typename Slots::Field>};
                     if constexpr (Slots::Field::layout == Storage::Array) view.surface = read.memory.surface;
                     else {
                         view.data         = read.memory.data;
@@ -533,8 +421,8 @@ namespace pyro {
                 const auto sample = [&cfg](double time) {
                     return six_faces([&](int i) -> typename Slots::Field::Value {
                         const auto q = cfg.exterior[i].at(time);
-                        if constexpr (channels<typename Slots::Field> == 1) return q[0];
-                        else if constexpr (channels<typename Slots::Field> == 2) return {q[0], q[1]};
+                        if constexpr (field_channels<typename Slots::Field> == 1) return q[0];
+                        else if constexpr (field_channels<typename Slots::Field> == 2) return {q[0], q[1]};
                         else return {q[0], q[1], q[2], q[3]};
                     });
                 };
@@ -590,7 +478,7 @@ namespace pyro {
                 }
                 if (const auto* trace = std::get_if<CharacteristicConfig>(&cfg.transport)) select(compiled::Transport<Advance, Slots>::characteristic, *trace, [&]<std::size_t i> { bind_characteristic<i>(field); }, cfg.name + " transport");
                 const auto count = std::count_if(config.emitters.begin(), config.emitters.end(), [id](const auto& input) { return input.field == id && input.phase == Phase::After; });
-                if constexpr (Slots::Field::location == Location::Cell && channels<typename Slots::Field> == 1) {
+                if constexpr (Slots::Field::location == Location::Cell && field_channels<typename Slots::Field> == 1) {
                     if (decay && count != 1 && config.time.decay_first) step.add_update(slots, *decay);
                     for (const auto& source : config.emitters) {
                         if (source.field != id) continue;
@@ -599,13 +487,13 @@ namespace pyro {
                             compiled::Transport<Advance, Slots>::sources, compiled::Source{g.shape, g.falloff, source.mode},
                             [&]<std::size_t i> {
                                 static constexpr auto spec = compiled::Transport<Advance, Slots>::sources[i];
-                                auto mask                  = region<spec.shape, spec.falloff>(source.geometry, 0.);
+                                auto mask                  = initialization.template region<spec.shape, spec.falloff>(source.geometry, 0.);
                                 auto& term                 = hold<ScalarSource<spec.mode, decltype(mask), float>>(mask, source.value.at(0), source.rate.at(0));
                                 timeline.animate(
                                     source.phase,
                                     [this, &term, &source](double time) {
                                         constexpr auto s = compiled::Transport<Advance, Slots>::sources[i];
-                                        if constexpr (s.shape != Shape::Mask) term.mask = region<s.shape, s.falloff>(source.geometry, time);
+                                        if constexpr (s.shape != Shape::Mask) term.mask = initialization.template region<s.shape, s.falloff>(source.geometry, time);
                                         term.value = source.value.at(time);
                                         term.rate  = source.rate.at(time);
                                     },
@@ -659,17 +547,8 @@ namespace pyro {
                   step(state, conditions, cfg.velocity.prediction, stream, pool) {
                 std::memcpy(simulation.uuid.data(), uuid.bytes, simulation.uuid.size());
 
-                masks.resize(config.geometry.size());
-                for (unsigned id = 0; id < config.geometry.size(); ++id) {
-                    const auto& g = config.geometry[id];
-                    if (g.shape != Shape::Mask) continue;
-                    auto& mask = masks[id].emplace(stream, pool);
-                    if (g.mask.size() != Cell::active_box.size()) throw std::runtime_error("Incorrect mask sample count");
-                    const auto result = cudaMemcpyAsync(mask.write_view().memory.data, g.mask.data(), Cell::Memory::byte_count, cudaMemcpyHostToDevice, stream.get());
-                    if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
-                }
-                if constexpr (mac) initialize(state.face[state.current], config.velocity.initial);
-                else initialize(state.cell[0], config.velocity.initial);
+                if constexpr (mac) initialization.apply(state.face[state.current], config.velocity.initial);
+                else initialization.apply(state.cell[0], config.velocity.initial);
                 create_fields();
 
                 values         = boundary(0.);
@@ -706,7 +585,7 @@ namespace pyro {
                         if constexpr (std::same_as<std::remove_cvref_t<decltype(data)>, std::monostate>) start(nullptr);
                         else {
                             expansion.emplace(stream, pool);
-                            initialize(*expansion, data);
+                            initialization.apply(*expansion, data);
                             start(expansion->read_view());
                         }
                     },

@@ -3,7 +3,8 @@ export module app.renderer;
 import std;
 import vulkan;
 import app.device;
-import pyro.scene;
+import app.scene;
+import app.solver;
 import app.volume;
 
 export namespace pyro::app {
@@ -46,7 +47,7 @@ export namespace pyro::app {
             device.logical.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet = *descriptors, .dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &output}, {});
         }
 
-        void render(vk::CommandBuffer command, const usd::Camera& camera, Output output) {
+        void render(vk::CommandBuffer command, const Camera& camera, Output output) {
             const auto& o  = origin;
             const auto& e  = physical_extent;
             const float sa = std::sin(camera.azimuth), ca = std::cos(camera.azimuth);

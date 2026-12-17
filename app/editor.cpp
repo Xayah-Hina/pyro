@@ -3,7 +3,8 @@
 
 import std;
 import vulkan;
-import pyro.scene;
+import app.scene;
+import app.solver;
 import app.device;
 import app.volume;
 import app.renderer;
@@ -11,7 +12,7 @@ import app.hud;
 
 namespace pyro::app {
     struct Editor {
-        Editor(Simulation& simulation, const usd::ViewConfig& settings)
+        Editor(Simulation& simulation, const ViewConfig& settings)
             : simulation(simulation),
               settings(settings),
               camera(settings.camera) {
@@ -153,8 +154,8 @@ namespace pyro::app {
     private:
         static constexpr vk::Extent2D initial_size{1280, 720};
         Simulation& simulation;
-        const usd::ViewConfig& settings;
-        usd::Camera camera;
+        const ViewConfig& settings;
+        Camera camera;
         HWND window{};
         POINT mouse{};
         RECT drag{};
@@ -243,7 +244,7 @@ namespace pyro::app {
 
 int wmain(int argc, wchar_t** argv) try {
     if (argc != 2) throw std::runtime_error("Usage: editor scene.usda");
-    const auto scene = pyro::usd::Scene::read(argv[1]);
+    const auto scene = pyro::app::Scene::read(argv[1]);
     pyro::Simulation::run(scene.simulation, true, [&](auto& simulation) { pyro::app::Editor{simulation, scene.view}.run(); });
     return 0;
 } catch (const std::exception& error) {
