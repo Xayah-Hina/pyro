@@ -21,9 +21,8 @@ namespace pyro {
                 if (time == 0.f) return current;
                 if (time == 1.f) return next;
                 const auto mix = [&](T x, T y) {
-                    using Data   = std::array<float, sizeof(T) / sizeof(float)>;
-                    auto a       = std::bit_cast<Data>(x);
-                    const auto b = std::bit_cast<Data>(y);
+                    auto a       = std::bit_cast<std::array<float, sizeof(T) / sizeof(float)>>(x);
+                    const auto b = std::bit_cast<std::array<float, sizeof(T) / sizeof(float)>>(y);
                     for (std::size_t i = 0; i < a.size(); ++i) a[i] = std::lerp(a[i], b[i], time);
                     return std::bit_cast<T>(a);
                 };
@@ -33,10 +32,9 @@ namespace pyro {
         }
 
         __device__ T at(Axis axis, Side side, float time) const {
-            using Channels = cuda::std::array<float, sizeof(T) / sizeof(float)>;
-            const auto a   = cuda::std::bit_cast<Channels>(current.at(axis, side));
-            const auto b   = cuda::std::bit_cast<Channels>(next.at(axis, side));
-            Channels result;
+            const auto a = cuda::std::bit_cast<cuda::std::array<float, sizeof(T) / sizeof(float)>>(current.at(axis, side));
+            const auto b = cuda::std::bit_cast<cuda::std::array<float, sizeof(T) / sizeof(float)>>(next.at(axis, side));
+            cuda::std::array<float, sizeof(T) / sizeof(float)> result;
 #pragma unroll
             for (int i = 0; i < static_cast<int>(a.size()); ++i) result[i] = time == 1.f ? b[i] : fmaf(time, b[i] - a[i], a[i]);
             return cuda::std::bit_cast<T>(result);

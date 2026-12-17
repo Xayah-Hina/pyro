@@ -1,5 +1,6 @@
 #ifndef PYRO_GRID_VECTOR_FIELD_CUH
 #define PYRO_GRID_VECTOR_FIELD_CUH
+#include "types.cuh"
 #include "field.cuh"
 #include <concepts>
 #include <cuda/memory_pool>
@@ -7,8 +8,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct VectorLayout { MAC, Cell, Vertex, Edge };
-
     template <typename GridType, typename Format, VectorLayout arrangement, Storage kind, PeriodicAxes axes, typename Layers>
     struct VectorField;
 

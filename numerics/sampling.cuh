@@ -37,11 +37,10 @@ namespace pyro {
 
         template <typename View>
         __device__ static auto sample(View field, float3 point) {
-            using Lattice = typename View::Lattice;
-            if constexpr (std::is_void_v<Lattice>) {
+            if constexpr (std::is_void_v<typename View::Lattice>) {
                 return float3{sample(field.x, point), sample(field.y, point), sample(field.z, point)};
             } else {
-                const Stencil stencil{grid_to_index<Lattice>(point), Lattice::active_box.extent};
+                const Stencil stencil{grid_to_index<typename View::Lattice>(point), View::Lattice::active_box.extent};
                 return stencil.evaluate([&](int3 index) { return field.load(index); });
             }
         }
@@ -69,27 +68,23 @@ namespace pyro {
             if constexpr (std::is_void_v<typename View::Lattice>) {
                 return float3{sample_periodic(field.x, point), sample_periodic(field.y, point), sample_periodic(field.z, point)};
             } else {
-                using Value = typename View::FieldType::Value;
-                return sample(field, point, Boundary<Value>{}, BoundaryValues<Value>{});
+                return sample(field, point, Boundary<typename View::FieldType::Value>{}, BoundaryValues<typename View::FieldType::Value>{});
             }
         }
 
         template <bool reconstruct, Axis axis, typename View, typename Rules>
             requires (filter == Filter::Trilinear && (View::FieldType::periodic == PeriodicAxes::XYZ || Rules::periodic == View::FieldType::periodic))
         __device__ static auto neighborhood(View field, float3 point, const Rules& rules) {
-            using Lattice = typename View::Lattice;
-            using Value   = typename View::FieldType::Value;
-            if constexpr (std::is_void_v<Lattice>) {
+            if constexpr (std::is_void_v<typename View::Lattice>) {
                 const auto x = neighborhood<reconstruct, Axis::X>(field.x, point, rules);
                 const auto y = neighborhood<reconstruct, Axis::Y>(field.y, point, rules);
                 const auto z = neighborhood<reconstruct, Axis::Z>(field.z, point, rules);
                 return SampleBounds<float3>{{x.minimum, y.minimum, z.minimum}, {x.maximum, y.maximum, z.maximum}, {x.linear, y.linear, z.linear}};
             } else {
-                constexpr int channels = sizeof(Value) / sizeof(float);
-                using Components       = cuda::std::array<float, channels>;
-                constexpr auto n       = Lattice::active_box.extent;
-                const Stencil stencil{grid_to_index<Lattice>(point), n};
-                Components low, high;
+                constexpr int channels = sizeof(typename View::FieldType::Value) / sizeof(float);
+                constexpr auto n       = View::Lattice::active_box.extent;
+                const Stencil stencil{grid_to_index<typename View::Lattice>(point), n};
+                cuda::std::array<float, channels> low, high;
 #pragma unroll
                 for (int c = 0; c < channels; ++c) {
                     low[c]  = FLT_MAX;
@@ -112,7 +107,7 @@ namespace pyro {
                             return rules.template load<axis, Rules::transports_velocity>(field, index, nullptr);
                         }
                     }();
-                    const auto data = cuda::std::bit_cast<Components>(value);
+                    const auto data = cuda::std::bit_cast<cuda::std::array<float, channels>>(value);
 #pragma unroll
                     for (int c = 0; c < channels; ++c) {
                         low[c]  = fminf(low[c], data[c]);
@@ -121,28 +116,27 @@ namespace pyro {
                     return value;
                 };
 
-                Value linear{};
+                typename View::FieldType::Value linear{};
                 if constexpr (reconstruct) linear = stencil.evaluate(read);
                 else {
 #pragma unroll
                     for (int i = 0; i < 8; ++i) read({stencil.x.base + (i & 1), stencil.y.base + ((i >> 1) & 1), stencil.z.base + (i >> 2)});
                 }
-                return SampleBounds<Value>{cuda::std::bit_cast<Value>(low), cuda::std::bit_cast<Value>(high), linear};
+                return SampleBounds<typename View::FieldType::Value>{cuda::std::bit_cast<typename View::FieldType::Value>(low), cuda::std::bit_cast<typename View::FieldType::Value>(high), linear};
             }
         }
 
         template <typename View>
         __device__ static auto sample_clamped(View field, float3 point) {
-            using Lattice = typename View::Lattice;
-            if constexpr (std::is_void_v<Lattice>) {
+            if constexpr (std::is_void_v<typename View::Lattice>) {
                 return float3{sample_clamped(field.x, point), sample_clamped(field.y, point), sample_clamped(field.z, point)};
             } else {
-                constexpr auto box = Lattice::storage_box;
+                constexpr auto box = View::Lattice::storage_box;
                 constexpr auto lo  = box.first;
                 constexpr int3 hi{lo.x + box.extent.x - 1, lo.y + box.extent.y - 1, lo.z + box.extent.z - 1};
-                const auto p = Lattice::Domain::template grid_to_index<Lattice::location>(point);
+                const auto p = View::Lattice::Domain::template grid_to_index<View::Lattice::location>(point);
                 const float3 clamped{fminf(fmaxf(p.x, lo.x), hi.x), fminf(fmaxf(p.y, lo.y), hi.y), fminf(fmaxf(p.z, lo.z), hi.z)};
-                const Stencil stencil{clamped, Lattice::active_box.extent};
+                const Stencil stencil{clamped, View::Lattice::active_box.extent};
                 return stencil.evaluate([&](int3 index) { return field.load(max(lo.x, min(index.x, hi.x)), max(lo.y, min(index.y, hi.y)), max(lo.z, min(index.z, hi.z))); });
             }
         }

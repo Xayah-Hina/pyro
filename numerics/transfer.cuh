@@ -78,17 +78,16 @@ namespace pyro {
                 return read(index);
             } else {
                 constexpr int channels = sizeof(read(index)) / sizeof(float);
-                using Components       = cuda::std::array<float, channels>;
                 const int i            = index + first<source, axis>;
-                const auto left        = cuda::std::bit_cast<Components>(read(i + radius - 1));
-                const auto right       = cuda::std::bit_cast<Components>(read(i + radius));
-                Components result;
+                const auto left        = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(i + radius - 1));
+                const auto right       = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(i + radius));
+                cuda::std::array<float, channels> result;
                 if constexpr (accuracy == 2) {
 #pragma unroll
                     for (int c = 0; c < channels; ++c) result[c] = .5f * (left[c] + right[c]);
                 } else {
-                    const auto far_left  = cuda::std::bit_cast<Components>(read(i));
-                    const auto far_right = cuda::std::bit_cast<Components>(read(i + 3));
+                    const auto far_left  = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(i));
+                    const auto far_right = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(i + 3));
 #pragma unroll
                     for (int c = 0; c < channels; ++c) result[c] = (9.f * (left[c] + right[c]) - (far_left[c] + far_right[c])) * .0625f;
                 }
@@ -98,19 +97,17 @@ namespace pyro {
 
         template <Location destination, bool single, Axis axis, typename View, typename... BC>
         __device__ static auto gather(View field, int3 index, const BC&... bc) {
-            using Lattice         = typename View::Lattice;
-            constexpr auto source = Lattice::location;
+            constexpr auto source = View::Lattice::location;
             const auto select     = [](auto value) {
-                if constexpr (single) return FieldAxis<Lattice, axis>::component(value);
+                if constexpr (single) return FieldAxis<typename View::Lattice, axis>::component(value);
                 else return value;
             };
 
             if constexpr (sizeof...(BC) != 0) {
                 const auto inside = [&]<Axis a>() {
-                    using Direction = FieldAxis<Lattice, a>;
-                    const int i     = Direction::component(index);
-                    if constexpr (shifted<source, destination, a>) return i + first<source, a> >= 0 && i + first<source, a> + accuracy <= Direction::count;
-                    else return static_cast<unsigned>(i) < Direction::count;
+                    const int i = FieldAxis<typename View::Lattice, a>::component(index);
+                    if constexpr (shifted<source, destination, a>) return i + first<source, a> >= 0 && i + first<source, a> + accuracy <= FieldAxis<typename View::Lattice, a>::count;
+                    else return static_cast<unsigned>(i) < FieldAxis<typename View::Lattice, a>::count;
                 };
                 if (!inside.template operator()<Axis::X>() || !inside.template operator()<Axis::Y>() || !inside.template operator()<Axis::Z>()) {
                     const auto extended = [&](const auto& boundary, const auto& values) { return stencil<source, destination>(index, [&](int3 p) { return select(boundary.load(field, p, values)); }); };
@@ -119,16 +116,16 @@ namespace pyro {
             }
 
             if constexpr (requires { View::FieldType::vector_layout; } && !View::FieldType::is_packed) {
-                if constexpr (single) return at<destination>(FieldAxis<Lattice, axis>::component(field), index);
+                if constexpr (single) return at<destination>(FieldAxis<typename View::Lattice, axis>::component(field), index);
                 else return float3{at<destination>(field.x, index), at<destination>(field.y, index), at<destination>(field.z, index)};
-            } else if constexpr (Lattice::layout != Storage::Array) {
+            } else if constexpr (View::Lattice::layout != Storage::Array) {
                 const auto view = [&] {
                     if constexpr (View::FieldType::is_packed) return field.packed;
                     else return field;
                 }();
                 const int base = view.offset(index);
                 return stencil<source, destination>({}, [&](int3 delta) {
-                    const auto value = view.memory.load(base + delta.x + delta.y * Lattice::Memory::stride_y + delta.z * Lattice::Memory::stride_z);
+                    const auto value = view.memory.load(base + delta.x + delta.y * View::Lattice::Memory::stride_y + delta.z * View::Lattice::Memory::stride_z);
                     if constexpr (View::FieldType::is_packed) return select(float3{value.x, value.y, value.z});
                     else return value;
                 });

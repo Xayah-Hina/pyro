@@ -1,6 +1,6 @@
 #ifndef PYRO_FLUID_ADVECTION_CUH
 #define PYRO_FLUID_ADVECTION_CUH
-#include "../numerics/transport_types.cuh"
+#include "types.cuh"
 #include "advection_boundary.cuh"
 #include <algorithm>
 #include <concepts>
@@ -146,9 +146,7 @@ namespace pyro {
     template <AdvectionMethod method, typename Source, typename Target, bool reuse_target>
         requires (!reuse_target || (method == AdvectionMethod::BFECC && (detail::LinearPrediction<typename Target::WriteView::Lattice> || detail::LinearPrediction<typename Target::X>) ))
     struct AdvectionWorkspace {
-        using Value   = typename Source::Value;
-        using Format  = std::conditional_t<std::same_as<Value, float2>, FP32x2, std::conditional_t<std::same_as<Value, float4>, FP32x4, FP32>>;
-        using Element = typename Format::Element;
+        using Format = std::conditional_t<std::same_as<typename Source::Value, float2>, FP32x2, std::conditional_t<std::same_as<typename Source::Value, float4>, FP32x4, FP32>>;
 
         static constexpr bool split    = std::is_void_v<typename Source::ReadView::Lattice> && std::is_void_v<typename Target::ReadView::Lattice>;
         static constexpr bool periodic = Source::periodic == PeriodicAxes::XYZ;
@@ -157,28 +155,27 @@ namespace pyro {
 
         template <typename Layout, bool mask>
         static constexpr std::size_t count() {
-            using Size = detail::Validity<Layout>;
-            if constexpr (split) return mask ? Size::plane_words : Size::plane_elements;
-            else return mask ? Size::words : Size::elements;
+            if constexpr (split) return mask ? detail::Validity<Layout>::plane_words : detail::Validity<Layout>::plane_elements;
+            else return mask ? detail::Validity<Layout>::words : detail::Validity<Layout>::elements;
         }
 
         static constexpr std::size_t prediction_count = predict && !reuse_target ? count<Target, false>() : 0;
         static constexpr std::size_t elements         = prediction_count + (correct ? count<Source, false>() : 0);
         static constexpr std::size_t prediction_words = predict && !periodic ? count<Target, true>() : 0;
         static constexpr std::size_t correction_words = correct && !periodic ? count<Source, true>() : 0;
-        static constexpr std::size_t alignment        = std::max(alignof(Element), alignof(unsigned));
-        static constexpr std::size_t byte_count       = elements * sizeof(Element) + (prediction_words + correction_words) * sizeof(unsigned);
+        static constexpr std::size_t alignment        = std::max(alignof(typename Format::Element), alignof(unsigned));
+        static constexpr std::size_t byte_count       = elements * sizeof(typename Format::Element) + (prediction_words + correction_words) * sizeof(unsigned);
 
-        Element* data;
+        typename Format::Element* data;
 
         explicit AdvectionWorkspace(std::byte* storage)
             requires (predict)
-            : data(reinterpret_cast<Element*>(storage)) {}
+            : data(reinterpret_cast<typename Format::Element*>(storage)) {}
 
         template <typename Layout>
         auto view(std::size_t offset) const {
             auto base = data + offset;
-            if constexpr (std::same_as<Value, float3> && !split) {
+            if constexpr (std::same_as<typename Source::Value, float3> && !split) {
                 using Temp       = VectorField<typename Source::Domain, FP32, Layout::vector_layout, Storage::Linear, Source::periodic, NoGhost>;
                 constexpr auto x = Temp::X::active_box.size();
                 constexpr auto y = Temp::Y::active_box.size();
@@ -218,10 +215,9 @@ namespace pyro {
                 constexpr int channels = sizeof(T) / sizeof(float);
                 constexpr int width    = sizeof(typename Read::FieldType::Value) / sizeof(float);
                 constexpr int first    = channels == width ? 0 : static_cast<int>(axis);
-                using Samples          = cuda::std::array<float, width>;
-                const auto low         = cuda::std::bit_cast<Samples>(bounds.minimum);
-                const auto high        = cuda::std::bit_cast<Samples>(bounds.maximum);
-                const auto base        = cuda::std::bit_cast<Samples>(bounds.linear);
+                const auto low         = cuda::std::bit_cast<cuda::std::array<float, width>>(bounds.minimum);
+                const auto high        = cuda::std::bit_cast<cuda::std::array<float, width>>(bounds.maximum);
+                const auto base        = cuda::std::bit_cast<cuda::std::array<float, width>>(bounds.linear);
                 auto result            = cuda::std::bit_cast<cuda::std::array<float, channels>>(candidate);
 #pragma unroll
                 for (int c = 0; c < channels; ++c) {
@@ -250,7 +246,6 @@ namespace pyro {
             constexpr auto site     = Write::Lattice::location;
             constexpr bool periodic = std::is_null_pointer_v<Rules>;
             constexpr int channels  = sizeof(Value) / sizeof(float);
-            using Components        = cuda::std::array<float, channels>;
             const auto select       = [](auto result) {
                 if constexpr (std::same_as<decltype(result), Value>) return result;
                 else return FieldAxis<typename Write::Lattice, axis>::component(result);
@@ -306,9 +301,9 @@ namespace pyro {
                     if constexpr (requires { src.field; }) return src.field.load(index);
                     else return src.load(index);
                 }();
-                const auto old     = cuda::std::bit_cast<Components>(original);
-                const auto reverse = cuda::std::bit_cast<Components>(back);
-                Components delta;
+                const auto old     = cuda::std::bit_cast<cuda::std::array<float, channels>>(original);
+                const auto reverse = cuda::std::bit_cast<cuda::std::array<float, channels>>(back);
+                cuda::std::array<float, channels> delta;
 #pragma unroll
                 for (int c = 0; c < channels; ++c) delta[c] = .5f * (old[c] - reverse[c]);
 
@@ -317,7 +312,7 @@ namespace pyro {
                     for (int c = 0; c < channels; ++c) delta[c] += old[c];
                     return cuda::std::bit_cast<Value>(delta);
                 } else if constexpr (same) {
-                    auto result = cuda::std::bit_cast<Components>(intermediate.load(index));
+                    auto result = cuda::std::bit_cast<cuda::std::array<float, channels>>(intermediate.load(index));
                     if (valid) {
 #pragma unroll
                         for (int c = 0; c < channels; ++c) result[c] += delta[c];
@@ -346,8 +341,8 @@ namespace pyro {
                         } else return Transfer<transfer_order>::template at<site>(error, index, Boundary<Value>{}, BoundaryValues<Value>{});
                     }();
 
-                    const auto offset = cuda::std::bit_cast<Components>(delta);
-                    auto result       = cuda::std::bit_cast<Components>(intermediate.load(index));
+                    const auto offset = cuda::std::bit_cast<cuda::std::array<float, channels>>(delta);
+                    auto result       = cuda::std::bit_cast<cuda::std::array<float, channels>>(intermediate.load(index));
                     if (valid) {
 #pragma unroll
                         for (int c = 0; c < channels; ++c) result[c] += offset[c];

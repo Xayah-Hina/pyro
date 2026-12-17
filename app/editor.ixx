@@ -6,7 +6,7 @@ export module app.editor;
 
 import std;
 import vulkan;
-import app.scene;
+import pyro.scene;
 import app.device;
 import app.volume;
 import app.renderer;
@@ -14,10 +14,10 @@ import app.hud;
 
 export namespace pyro::app {
     struct Editor {
-        Editor(Simulation& simulation, const Scene& scene)
+        Editor(Simulation& simulation, const usd::ViewConfig& settings)
             : simulation(simulation),
-              scene(scene),
-              camera(scene.camera) {
+              settings(settings),
+              camera(settings.camera) {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             const WNDCLASSW type{.lpfnWndProc = events, .hInstance = GetModuleHandleW(nullptr), .hCursor = LoadCursorW(nullptr, IDC_ARROW), .hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)), .lpszClassName = L"PyroEditor"};
             if (!RegisterClassW(&type)) throw std::system_error(GetLastError(), std::system_category());
@@ -44,9 +44,9 @@ export namespace pyro::app {
             auto surface = device.instance.createWin32SurfaceKHR({.hinstance = GetModuleHandleW(nullptr), .hwnd = window});
             if (!device.physical.getSurfaceSupportKHR(device.family, *surface)) throw std::runtime_error("Queue cannot present");
 
-            Volume volume(device, scene.simulation.domain.resolution[0], true);
-            Renderer renderer(device, volume, scene.simulation.domain, initial_size);
-            Hud hud(device, scene);
+            Volume volume(device, simulation, settings.field, true);
+            Renderer renderer(device, volume, simulation.domain, initial_size);
+            Hud hud(device, simulation, settings.title);
             hud.bind(*renderer.color->view);
 
             vk::raii::SwapchainKHR chain{nullptr};
@@ -94,7 +94,7 @@ export namespace pyro::app {
                     const bool publish = (!paused || !volume.ready) && volume.submitted == volume.ready;
                     if (publish) {
                         simulation.advance(paused ? 0u : 1u);
-                        volume.publish(simulation.stream, simulation.fields[scene.field][simulation.current]);
+                        volume.publish();
                     }
                     const auto completed = device.logical.waitForFences(*fence, true, ~std::uint64_t{});
                     if (completed != vk::Result::eSuccess) throw std::runtime_error("Render fence failed");
@@ -160,8 +160,8 @@ export namespace pyro::app {
     private:
         static constexpr vk::Extent2D initial_size{1280, 720};
         Simulation& simulation;
-        const Scene& scene;
-        Camera camera;
+        const usd::ViewConfig& settings;
+        usd::Camera camera;
         HWND window{};
         POINT mouse{};
         RECT drag{};

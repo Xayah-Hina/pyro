@@ -1,12 +1,11 @@
 #ifndef PYRO_FLUID_BUOYANCY_CUH
 #define PYRO_FLUID_BUOYANCY_CUH
+#include "types.cuh"
 #include "force.cuh"
 #include "state.cuh"
 #include <cstddef>
 
 namespace pyro {
-    enum struct BuoyancyMode : unsigned char { Temperature, Smoke, Combined };
-
     template <BuoyancyMode mode, ForceDirection direction, int order>
         requires (order == 2 || order == 4)
     struct Buoyancy {

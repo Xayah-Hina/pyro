@@ -1,5 +1,6 @@
 #ifndef PYRO_NUMERICS_KRYLOV_CUH
 #define PYRO_NUMERICS_KRYLOV_CUH
+#include "types.cuh"
 #include "../grid/control_volume.cuh"
 #include "mean.cuh"
 #include "poisson.cuh"
@@ -13,7 +14,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct KrylovMethod : unsigned char { CG, DiagonalPCG, CachedDiagonalPCG, MGPCG };
     enum struct MultigridProjection : unsigned char { Fused, Separate };
 
     struct FixedBudget {
@@ -44,7 +44,10 @@ namespace pyro {
         concept KrylovVector = FieldView<View, writable> && OnGrid<View, Domain, axes> && std::same_as<typename View::FieldType::Format, FP32> && (View::FieldType::location == site && View::FieldType::layout != Storage::Array);
 
         template <typename System, typename Domain, PeriodicAxes axes, KrylovMethod method, typename Field, typename Inverse, Location site>
-        concept KrylovSystem = std::same_as<typename System::Domain, Domain> && (System::periodic == axes) && KrylovVector<typename Field::ReadView, Domain, axes, site, false> && KrylovVector<typename Field::WriteView, Domain, axes, site, true> && (System::site == site) && ((method == KrylovMethod::MGPCG && std::is_null_pointer_v<Inverse> && requires(System mg) {
+        concept KrylovSystem = std::same_as<typename System::Domain, Domain> && (System::periodic == axes) && (System::site == site) && requires(Field& solution) {
+            { solution.read_view() } -> KrylovVector<Domain, axes, site, false>;
+            { solution.write_view() } -> KrylovVector<Domain, axes, site, true>;
+        } && ((method == KrylovMethod::MGPCG && std::is_null_pointer_v<Inverse> && requires(System mg) {
             mg.op;
             typename System::Workspace;
         }) || (requires { System::stencil; } && (((method == KrylovMethod::CG || method == KrylovMethod::DiagonalPCG) && std::is_null_pointer_v<Inverse>) || (method == KrylovMethod::CachedDiagonalPCG && KrylovVector<Inverse, Domain, axes, site, false>) )));
@@ -74,13 +77,12 @@ namespace pyro {
 
         template <typename MG>
         struct MultigridWorkspace {
-            using Inner                             = typename MG::Workspace;
-            static constexpr std::size_t alignment  = std::max(Workspace::alignment, Inner::alignment);
-            static constexpr std::size_t offset     = (Workspace::byte_count + Inner::alignment - 1) / Inner::alignment * Inner::alignment;
-            static constexpr std::size_t byte_count = offset + Inner::byte_count;
+            static constexpr std::size_t alignment  = std::max(Workspace::alignment, MG::Workspace::alignment);
+            static constexpr std::size_t offset     = (Workspace::byte_count + MG::Workspace::alignment - 1) / MG::Workspace::alignment * MG::Workspace::alignment;
+            static constexpr std::size_t byte_count = offset + MG::Workspace::byte_count;
 
             Workspace krylov;
-            Inner multigrid;
+            typename MG::Workspace multigrid;
 
             explicit MultigridWorkspace(std::byte* storage)
                 : krylov(storage),
@@ -111,8 +113,7 @@ namespace pyro {
         }
 
         using Vector                     = Field<Domain, FP32, site, Storage::Linear, axes, NoGhost>;
-        using Geometry                   = ControlVolume<Vector>;
-        static constexpr unsigned count  = Geometry::count;
+        static constexpr unsigned count  = ControlVolume<Vector>::count;
         static constexpr unsigned blocks = (count + threads - 1) / threads;
         using Reduce                     = TransformReduce<count, threads, block_limit>;
 
@@ -225,7 +226,7 @@ namespace pyro {
             bool use_tolerance;
 
             __device__ void accumulate(Partial& sum, unsigned i) const {
-                const int3 index = Geometry::index(i);
+                const int3 index = ControlVolume<Vector>::index(i);
                 const float b    = rhs.load(index);
                 float r          = b;
                 if constexpr (guess == InitialGuess::Zero) dst.store(index, 0.f);
@@ -280,7 +281,7 @@ namespace pyro {
 
             __device__ void accumulate(T& sum, unsigned i) const {
                 const typename Vector::ReadView p{{work.direction}};
-                const float q   = op.apply(p, Geometry::index(i));
+                const float q   = op.apply(p, ControlVolume<Vector>::index(i));
                 work.product[i] = q;
                 sum += T(work.direction[i]) * T(q);
             }
@@ -303,7 +304,7 @@ namespace pyro {
             Precondition precondition;
 
             __device__ void accumulate(Partial& sum, unsigned i) const {
-                const int3 index  = Geometry::index(i);
+                const int3 index  = ControlVolume<Vector>::index(i);
                 const float alpha = static_cast<float>(work.state->alpha);
                 const float r     = fmaf(-alpha, work.product[i], work.residual[i]);
                 x.store(index, fmaf(alpha, work.direction[i], x.load(index)));
@@ -351,7 +352,7 @@ namespace pyro {
                 float z;
                 if constexpr (Precondition::multigrid) z = work.product[i];
                 else {
-                    z = precondition.apply(r, Geometry::index(i));
+                    z = precondition.apply(r, ControlVolume<Vector>::index(i));
                     if constexpr (!Precondition::identity) work.product[i] = z;
                 }
                 sum.rho += T(r) * T(z);
@@ -402,7 +403,7 @@ namespace pyro {
             const T* mean;
 
             __device__ void accumulate(Partial& sum, unsigned i) const {
-                const T r = op.residual(x, rhs, Geometry::index(i));
+                const T r = op.residual(x, rhs, ControlVolume<Vector>::index(i));
                 sum.squared += r * r;
                 sum.peak = cuda::std::fmax(sum.peak, cuda::std::abs(r));
                 if constexpr (multigrid && projected) {
@@ -461,7 +462,7 @@ namespace pyro {
 
             const auto run = [&]<bool projected>() {
                 const auto initialize = [&]<bool restart>() {
-                    const Initialize<restart ? InitialGuess::Existing : guess, restart, projected, Precondition, Rhs, typename Field::ReadView, typename Field::WriteView> init{precondition, rhs, x, dst, work, absolute, relative, tolerance};
+                    const Initialize<restart ? InitialGuess::Existing : guess, restart, projected, Precondition, Rhs, decltype(solution.read_view()), decltype(solution.write_view())> init{precondition, rhs, x, dst, work, absolute, relative, tolerance};
                     if constexpr (multigrid && restart) Reduce::template apply<false>(init, work.state, work.scratch, stream, &work.state->needs_preconditioner);
                     else Reduce::template apply<restart>(init, work.state, work.scratch, stream, nullptr);
                     if constexpr (projected && !multigrid) {
@@ -470,7 +471,7 @@ namespace pyro {
                     }
                 };
 
-                const auto inspect = [&](bool last) { Reduce::template apply<false>(Inspect<projected, multigrid, Op, Rhs, typename Field::ReadView>{op, rhs, x, output, last, work.residual, &work.state->residual_mean}, work.state, work.scratch, stream, nullptr); };
+                const auto inspect = [&](bool last) { Reduce::template apply<false>(Inspect<projected, multigrid, Op, Rhs, decltype(solution.read_view())>{op, rhs, x, output, last, work.residual, &work.state->residual_mean}, work.state, work.scratch, stream, nullptr); };
                 const auto finish  = [&](bool last) {
                     if constexpr (projected) normalize(dst, work, stream);
                     inspect(last);
@@ -510,7 +511,7 @@ namespace pyro {
                     }
 
                     Reduce::template apply<true>(Product<Op>{op, work}, work.state, work.scratch, stream, nullptr);
-                    Reduce::template apply<true>(Update<projected, typename Field::WriteView, Precondition>{dst, work, precondition}, work.state, work.scratch, stream, nullptr);
+                    Reduce::template apply<true>(Update<projected, decltype(solution.write_view()), Precondition>{dst, work, precondition}, work.state, work.scratch, stream, nullptr);
                     if constexpr (!multigrid) {
                         if constexpr (projected) Reduce::template apply<true>(PreconditionedProducts<false, true, true, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
                         if (i + 1 < limit && (!budget.restart_interval || (i + 1) % budget.restart_interval != 0)) {

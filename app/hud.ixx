@@ -8,7 +8,7 @@ export module app.hud;
 import std;
 import vulkan;
 import app.device;
-import app.scene;
+import app.volume;
 
 export namespace pyro::app {
     struct Hud {
@@ -20,16 +20,15 @@ export namespace pyro::app {
         Layout geometry{};
         vk::Extent2D extent{};
 
-        Hud(Device& device, const Scene& scene)
+        Hud(Device& device, const Simulation& simulation, const std::string& title)
             : queries(device.logical, vk::QueryPoolCreateInfo{.queryType = vk::QueryType::eTimestamp, .queryCount = 2}),
               device(device),
-              title(scene.title),
-              grid_size(scene.simulation.domain.resolution[0]),
+              title(title),
+              grid_size(std::format("{}x{}x{} {}", simulation.domain.resolution[0], simulation.domain.resolution[1], simulation.domain.resolution[2], simulation.layout == VectorLayout::MAC ? "MAC" : "Cell")),
               tick_ms(device.physical.getProperties().limits.timestampPeriod * 1.e-6),
-              sum(Metrics::Field + scene.simulation.fields.size() + 2),
+              sum(simulation.metrics.labels.size() + 2),
               mean(sum.size()),
               lines((sum.size() + 3) * stride) {
-            for (const auto& field : scene.simulation.fields) labels.emplace_back("  " + field.name);
             previous.resize(sum.size() - 1);
             constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
             constexpr vk::DescriptorSetLayoutBinding bindings[]{{0, vk::DescriptorType::eSampledImage, 1, stage}, {1, vk::DescriptorType::eStorageBuffer, 1, stage}, {2, vk::DescriptorType::eStorageImage, 1, stage}};
@@ -95,21 +94,21 @@ export namespace pyro::app {
                 std::ranges::copy(text, lines.data() + row++ * stride);
             };
             const auto stage = [&](std::size_t index, std::string_view label) {
-                const auto unit = index == Metrics::Simulation || index >= mean.size() - 2 ? " ms" : "";
+                const auto unit = index == 0 || index >= mean.size() - 2 ? " ms" : "";
                 if (frame_ms) write(std::format("{:<16}{:>7.2f}{}", label, mean[index], unit));
                 else write(std::format("{:<16}{:>7}{}", label, "--", unit));
             };
             if (paused) write("PAUSED");
             else if (frame_ms) write(std::format("{:.1f} FPS   {:.2f} ms", 1000. / frame_ms, frame_ms));
             else write("-- FPS   -- ms");
-            write(std::format("{}\x7f MAC   Step {}   {:.3f} s", grid_size, metrics.step, metrics.time));
+            write(std::format("{}   Step {}   {:.3f} s", grid_size, metrics.step, metrics.time));
             if (!title.empty()) write(title);
             geometry.simulation = row;
-            constexpr std::array<std::string_view, Metrics::Field> stages{"Simulation", "  Velocity", "  Forces", "  Pressure", "  Projection", "  Sources"};
-            for (unsigned i = 0; i < Metrics::Sources; ++i)
-                if (metrics.active[i]) stage(i, stages[i]);
-            for (std::size_t i = 0; i < labels.size(); ++i) stage(Metrics::Field + i, std::string_view(labels[i]).substr(0, 16));
-            if (metrics.active[Metrics::Sources]) stage(Metrics::Sources, stages[Metrics::Sources]);
+            for (std::size_t i = 0; i < metrics.labels.size(); ++i) {
+                const auto& label = metrics.labels[i];
+                if (i == 0) stage(i, label);
+                else stage(i, "  " + label.substr(0, 14));
+            }
             geometry.transfer = row;
             stage(mean.size() - 2, "Transfer");
             stage(mean.size() - 1, "Rendering");
@@ -130,8 +129,7 @@ export namespace pyro::app {
 
         Device& device;
         const std::string& title;
-        const unsigned grid_size;
-        std::vector<std::string> labels;
+        const std::string grid_size;
         const double tick_ms;
         vk::raii::DescriptorSetLayout layout{nullptr};
         vk::raii::DescriptorPool pool{nullptr};

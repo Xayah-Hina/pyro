@@ -1,6 +1,6 @@
 #ifndef PYRO_NUMERICS_INTERPOLATION_CUH
 #define PYRO_NUMERICS_INTERPOLATION_CUH
-#include "transport_types.cuh"
+#include "types.cuh"
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda_runtime.h>
@@ -40,18 +40,17 @@ namespace pyro {
                 return read(base);
             } else {
                 constexpr int channels = sizeof(read(base)) / sizeof(float);
-                using Components       = cuda::std::array<float, channels>;
-                Components result;
+                cuda::std::array<float, channels> result;
                 if constexpr (filter == Filter::Trilinear) {
-                    const auto a = cuda::std::bit_cast<Components>(read(base));
-                    const auto b = cuda::std::bit_cast<Components>(read(base + 1));
+                    const auto a = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(base));
+                    const auto b = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(base + 1));
 #pragma unroll
                     for (int c = 0; c < channels; ++c) result[c] = weights.x * a[c] + weights.y * b[c];
                 } else {
-                    const auto a = cuda::std::bit_cast<Components>(read(base - 1));
-                    const auto b = cuda::std::bit_cast<Components>(read(base));
-                    const auto c = cuda::std::bit_cast<Components>(read(base + 1));
-                    const auto d = cuda::std::bit_cast<Components>(read(base + 2));
+                    const auto a = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(base - 1));
+                    const auto b = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(base));
+                    const auto c = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(base + 1));
+                    const auto d = cuda::std::bit_cast<cuda::std::array<float, channels>>(read(base + 2));
 #pragma unroll
                     for (int n = 0; n < channels; ++n) {
                         const float value = weights.y * b[n] + weights.z * c[n];

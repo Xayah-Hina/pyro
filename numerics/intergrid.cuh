@@ -1,13 +1,12 @@
 #ifndef PYRO_NUMERICS_INTERGRID_CUH
 #define PYRO_NUMERICS_INTERGRID_CUH
+#include "types.cuh"
 #include "poisson.cuh"
 #include <cuda/std/array>
 #include <cuda/stream>
 #include <type_traits>
 
 namespace pyro {
-    enum struct IntergridMethod : unsigned char { PiecewiseConstant, Trilinear };
-
     namespace detail {
         template <typename Fine, typename Coarse>
         concept AdjacentGrids = Fine::resolution.x == 2 * Coarse::resolution.x && Fine::resolution.y == 2 * Coarse::resolution.y && Fine::resolution.z == 2 * Coarse::resolution.z && Fine::spacing.x * 2 == Coarse::spacing.x && Fine::spacing.y * 2 == Coarse::spacing.y && Fine::spacing.z * 2 == Coarse::spacing.z && Fine::origin.x == Coarse::origin.x && Fine::origin.y == Coarse::origin.y && Fine::origin.z == Coarse::origin.z;

@@ -1,10 +1,9 @@
 #ifndef PYRO_FLUID_FLOW_BOUNDARY_CUH
 #define PYRO_FLUID_FLOW_BOUNDARY_CUH
+#include "types.cuh"
 #include "../grid/boundary.cuh"
 
 namespace pyro {
-    enum struct FlowCondition : unsigned char { SlipWall, NormalVelocity, PressureDirichlet, PressureNeumann, PressureRobin };
-
     struct FlowFace {
         FlowCondition kind = FlowCondition::NormalVelocity;
         float a            = 1.f;

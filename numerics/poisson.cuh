@@ -1,5 +1,6 @@
 #ifndef PYRO_NUMERICS_POISSON_CUH
 #define PYRO_NUMERICS_POISSON_CUH
+#include "types.cuh"
 #include "../grid/boundary.cuh"
 #include "linear_solver.cuh"
 #include "operators.cuh"
@@ -9,8 +10,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct PoissonStencil : unsigned char { Second, DivGrad4, Laplacian4 };
-
     namespace detail {
         template <typename View, typename Domain, PeriodicAxes axes, bool writable>
         concept PoissonCell = FieldView<View, writable> && OnGrid<View, Domain, axes> && std::same_as<typename View::FieldType::Format, FP32> && (View::FieldType::location == Location::Cell && View::FieldType::layout != Storage::Array);
@@ -152,12 +151,11 @@ namespace pyro {
         __device__ float rhs_shift(int3 index, const BoundaryValues<float>& values) const {
             float shift           = 0.f;
             const auto axis_shift = [&]<Axis axis>() {
-                using Geometry = FieldAxis<Cell, axis>;
-                if constexpr (!Geometry::periodic) {
+                if constexpr (!FieldAxis<Cell, axis>::periodic) {
                     constexpr int low = 2 * static_cast<int>(axis);
-                    const int i       = Geometry::component(index);
+                    const int i       = FieldAxis<Cell, axis>::component(index);
                     if (i == 0) shift += weight<axis, Side::Low>(index) * boundary[low].rhs * values.at(axis, Side::Low);
-                    if (i == Geometry::length - 1) shift += weight<axis, Side::High>(index) * boundary[low + 1].rhs * values.at(axis, Side::High);
+                    if (i == FieldAxis<Cell, axis>::length - 1) shift += weight<axis, Side::High>(index) * boundary[low + 1].rhs * values.at(axis, Side::High);
                 }
             };
             axis_shift.template operator()<Axis::X>();
@@ -213,14 +211,13 @@ namespace pyro {
 
         template <Axis axis, Side side>
         __device__ float weight(int3 index) const {
-            using Geometry          = FieldAxis<Cell, axis>;
-            constexpr float inverse = 1.f / Geometry::spacing;
+            constexpr float inverse = 1.f / FieldAxis<Cell, axis>::spacing;
             constexpr float scale   = inverse * inverse;
             if constexpr (!constant_coefficient && side == Side::High) {
-                int& i = Geometry::component(index);
+                int& i = FieldAxis<Cell, axis>::component(index);
                 ++i;
-                if constexpr (Geometry::periodic)
-                    if (i == Geometry::length) i = 0;
+                if constexpr (FieldAxis<Cell, axis>::periodic)
+                    if (i == FieldAxis<Cell, axis>::length) i = 0;
             }
             return face_coefficient<axis>(index) * scale;
         }

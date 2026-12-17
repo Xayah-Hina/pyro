@@ -25,12 +25,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(CUDAToolkit 13 REQUIRED)
 add_library(pyro_core STATIC)
 target_sources(pyro_core PRIVATE
+        core/types.cuh
         core/memory.cuh
         core/memory.cu
         core/fft.cuh
         core/fft.cu
         core/reduction.cuh
         core/timing.cuh
+        grid/types.cuh
         grid/control_volume.cuh
         grid/grid.cuh
         grid/presets.cuh
@@ -38,7 +40,7 @@ target_sources(pyro_core PRIVATE
         grid/vector_field.cuh
         grid/boundary.cuh
         grid/boundary.cu
-        numerics/transport_types.cuh
+        numerics/types.cuh
         numerics/interpolation.cuh
         numerics/sampling.cuh
         numerics/difference.cuh
@@ -55,6 +57,7 @@ target_sources(pyro_core PRIVATE
         numerics/mean.cuh
         numerics/krylov.cuh
         numerics/multigrid.cuh
+        fluid/types.cuh
         fluid/flow_boundary.cuh
         fluid/advection_boundary.cuh
         fluid/advection.cuh
@@ -77,6 +80,14 @@ target_sources(pyro_core PRIVATE
         fluid/diagnostics.cuh)
 target_link_libraries(pyro_core PUBLIC CUDA::cudart CUDA::cufft)
 
+add_library(pyro_solver STATIC
+        solver/config.cuh
+        solver/specializations.cuh
+        solver/simulation.cuh
+        solver/simulation.cu)
+target_link_libraries(pyro_solver PUBLIC pyro_core)
+set_source_files_properties(solver/simulation.cu PROPERTIES COMPILE_OPTIONS --split-compile=12)
+
 if (WIN32)
     target_compile_options(pyro_core PUBLIC
             "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/Zc:preprocessor>"
@@ -90,8 +101,15 @@ endif ()
 # ============================================================================
 # Windows visualization
 # ============================================================================
-if (WIN32)
+option(PYRO_BUILD_APP "Build the Windows USD reader and visualization" ${WIN32})
+if (WIN32 AND PYRO_BUILD_APP)
     include(cmake/openusd.cmake)
+    add_library(pyro_usd STATIC usd/scene.cpp)
+    target_sources(pyro_usd PUBLIC FILE_SET CXX_MODULES FILES usd/scene.ixx)
+    target_compile_options(pyro_usd PRIVATE /permissive- /Zc:preprocessor)
+    target_compile_definitions(pyro_usd PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(pyro_usd PRIVATE OpenUSD::Core)
+
     find_package(Vulkan 1.4 REQUIRED)
     find_program(SLANGC slangc REQUIRED HINTS "$ENV{VULKAN_SDK}/Bin")
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
@@ -107,20 +125,16 @@ if (WIN32)
 
     add_library(app_cuda STATIC
             app/cuda_volume.cuh
-            app/cuda_volume.cu
-            app/simulation.cuh
-            app/simulation.cu)
+            app/cuda_volume.cu)
     target_link_libraries(app_cuda PRIVATE pyro_core)
-    set_source_files_properties(app/simulation.cu PROPERTIES COMPILE_OPTIONS --split-compile=12)
 
-    add_library(app_common STATIC app/scene.cpp)
+    add_library(app_common STATIC)
     target_sources(app_common PUBLIC FILE_SET CXX_MODULES FILES
-            app/scene.ixx
             app/device.ixx
             app/volume.ixx
             app/renderer.ixx)
-    target_link_libraries(app_common PUBLIC vulkan_module PRIVATE app_cuda OpenUSD::Core CUDA::cudart)
-    set_target_properties(vulkan_module app_cuda app_common PROPERTIES
+    target_link_libraries(app_common PUBLIC vulkan_module pyro_solver pyro_usd PRIVATE app_cuda)
+    set_target_properties(vulkan_module pyro_usd app_cuda app_common PROPERTIES
             ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/app")
 
     function(add_compute_shader target source entry)

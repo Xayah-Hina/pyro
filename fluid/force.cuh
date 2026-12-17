@@ -1,14 +1,12 @@
 #ifndef PYRO_FLUID_FORCE_CUH
 #define PYRO_FLUID_FORCE_CUH
+#include "types.cuh"
 #include "source.cuh"
 #include <concepts>
 #include <cuda/stream>
 #include <type_traits>
 
 namespace pyro {
-    enum struct VelocityMode : unsigned char { Acceleration, Target, Set };
-    enum struct ForceDirection : unsigned char { X, Y, Z, Vector };
-
     template <VelocityMode mode, typename Input, typename Mask>
     struct VelocitySource {
         static constexpr bool finite_update = mode != VelocityMode::Acceleration;
@@ -62,11 +60,10 @@ namespace pyro {
     private:
         template <typename Lattice, Axis axis>
         __device__ float target(int3 index) const {
-            using Direction = FieldAxis<Lattice, axis>;
-            if constexpr (std::same_as<std::remove_cv_t<Input>, float3>) return Direction::component(value);
+            if constexpr (std::same_as<std::remove_cv_t<Input>, float3>) return FieldAxis<Lattice, axis>::component(value);
             else if constexpr (requires { typename Input::FieldType; }) {
                 static_assert(std::same_as<typename Lattice::Domain, typename Input::FieldType::Domain> && Input::FieldType::periodic == Lattice::periodic);
-                if constexpr (!Input::FieldType::is_packed) return detail::source_value<Lattice, 2>(Direction::component(value), index);
+                if constexpr (!Input::FieldType::is_packed) return detail::source_value<Lattice, 2>(FieldAxis<Lattice, axis>::component(value), index);
                 else {
                     Boundary<float3> boundary{};
                     constexpr auto clamp = Extension::Clamp;
@@ -75,7 +72,7 @@ namespace pyro {
                 }
             } else {
                 const auto v = value(Lattice::Domain::template index_to_world<Lattice::location>(index));
-                return Direction::component(v);
+                return FieldAxis<Lattice, axis>::component(v);
             }
         }
     };

@@ -124,7 +124,7 @@ namespace pyro {
         template <detail::DiagnosticScalar<Domain> Smoke, detail::DiagnosticScalar<Domain> Heat>
             requires (Smoke::FieldType::periodic == Heat::FieldType::periodic)
         void smoke(Smoke field, Heat temperature, SmokeStatistics<T>* output) {
-            Reduce::template apply<false>(Plume<Smoke, Heat>{field, temperature}, output, scratch.data(), stream, nullptr);
+            Reduce::template apply<false>(SmokeReduction<Smoke, Heat>{field, temperature}, output, scratch.data(), stream, nullptr);
         }
 
         template <typename View>
@@ -382,7 +382,7 @@ namespace pyro {
         };
 
         template <typename Smoke, typename Heat>
-        struct Plume {
+        struct SmokeReduction {
             struct Partial {
                 T low  = cuda::std::numeric_limits<T>::infinity();
                 T high = -cuda::std::numeric_limits<T>::infinity();
@@ -461,9 +461,8 @@ namespace pyro {
                 const T back       = faces.z.load(p.x, p.y, (axes & 4) && p.z + 1 == n.z ? 0 : p.z + 1);
                 using Cell         = Field<Domain, FP32, Location::Cell, Storage::Linear, Faces::FieldType::periodic, NoGhost>;
                 const auto flux    = [&]<Axis axis>() {
-                    using Face = Interface<Cell, axis>;
-                    const T lo = Face::template speed<order>(faces, p, 0u);
-                    const T hi = Face::template speed<order>(faces, Face::right(p), 0u);
+                    const T lo = Interface<Cell, axis>::template speed<order>(faces, p, 0u);
+                    const T hi = Interface<Cell, axis>::template speed<order>(faces, Interface<Cell, axis>::right(p), 0u);
                     return (cuda::std::fmax(-lo, T(0)) + cuda::std::fmax(hi, T(0))) / T(FieldAxis<Cell, axis>::spacing);
                 };
                 const T rate = flux.template operator()<Axis::X>() + flux.template operator()<Axis::Y>() + flux.template operator()<Axis::Z>();
@@ -584,9 +583,8 @@ namespace pyro {
 
         template <typename View>
         __device__ static auto load(View field, int3 p) {
-            using Data = cuda::std::array<float, detail::channel_count<View>>;
-            if constexpr (std::is_void_v<typename View::Lattice>) return Data{field.x.load(p), field.y.load(p), field.z.load(p)};
-            else return cuda::std::bit_cast<Data>(field.load(p));
+            if constexpr (std::is_void_v<typename View::Lattice>) return cuda::std::array<float, detail::channel_count<View>>{field.x.load(p), field.y.load(p), field.z.load(p)};
+            else return cuda::std::bit_cast<cuda::std::array<float, detail::channel_count<View>>>(field.load(p));
         }
     };
 }

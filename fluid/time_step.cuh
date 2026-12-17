@@ -65,15 +65,13 @@ namespace pyro {
             __device__ void accumulate(Rates& rates, unsigned i) const {
                 const int3 p    = ControlVolume<Lattice>::index(i);
                 const auto part = [&]<Axis axis>() {
-                    using Geometry = FieldAxis<Lattice, axis>;
-                    using Face     = Interface<Lattice, axis>;
-                    const float a  = Face::velocity(faces, p) / Geometry::spacing;
-                    const float b  = Face::velocity(faces, Face::right(p)) / Geometry::spacing;
+                    const float a = Interface<Lattice, axis>::velocity(faces, p) / FieldAxis<Lattice, axis>::spacing;
+                    const float b = Interface<Lattice, axis>::velocity(faces, Interface<Lattice, axis>::right(p)) / FieldAxis<Lattice, axis>::spacing;
                     if constexpr (Lattice::location == Location::Cell) rates.displacement = fmaxf(rates.displacement, fmaxf(fabsf(a), fabsf(b)));
                     if constexpr (Lattice::location == Location::Cell && divergence_order != 2) {
-                        const float lo = Face::template speed<divergence_order>(faces, p, 0u);
-                        const float hi = Face::template speed<divergence_order>(faces, Face::right(p), 0u);
-                        return (fmaxf(-lo, 0.f) + fmaxf(hi, 0.f)) / Geometry::spacing;
+                        const float lo = Interface<Lattice, axis>::template speed<divergence_order>(faces, p, 0u);
+                        const float hi = Interface<Lattice, axis>::template speed<divergence_order>(faces, Interface<Lattice, axis>::right(p), 0u);
+                        return (fmaxf(-lo, 0.f) + fmaxf(hi, 0.f)) / FieldAxis<Lattice, axis>::spacing;
                     }
                     return (fmaxf(-a, 0.f) + fmaxf(b, 0.f)) / ControlVolume<Lattice>::template fraction<axis>(p);
                 };

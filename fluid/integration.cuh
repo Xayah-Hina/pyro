@@ -1,11 +1,9 @@
 #ifndef PYRO_FLUID_INTEGRATION_CUH
 #define PYRO_FLUID_INTEGRATION_CUH
+#include "types.cuh"
 #include <cuda_runtime.h>
 
 namespace pyro {
-    enum struct Integration : unsigned char { Euler, Midpoint, SspRK2, SspRK3 };
-    enum struct Splitting : unsigned char { Lie, Strang };
-
     struct Budget {
         double mass, low_x, high_x, low_y, high_y, low_z, high_z;
 

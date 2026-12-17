@@ -1,26 +1,25 @@
 module;
-#include "simulation.cuh"
+#include "../solver/config.cuh"
 
-export module app.scene;
+export module pyro.scene;
 
 import std;
 
-export namespace pyro::app {
-    using ::pyro::DomainConfig;
-    using ::pyro::Metrics;
-    using ::pyro::Simulation;
-
+export namespace pyro::usd {
     struct Camera {
         std::array<float, 3> target;
         float azimuth, elevation, distance, vertical_fov;
     };
 
-    struct Scene {
-        SimulationConfig simulation;
+    struct ViewConfig {
         Camera camera;
         std::string title;
-        unsigned field, steps;
+        unsigned field;
+    };
 
+    struct Scene {
+        SimulationConfig simulation;
+        ViewConfig view;
         static Scene read(const std::filesystem::path& path);
     };
 }

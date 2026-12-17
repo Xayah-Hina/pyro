@@ -1,12 +1,12 @@
 #ifndef PYRO_NUMERICS_RELAXATION_CUH
 #define PYRO_NUMERICS_RELAXATION_CUH
+#include "types.cuh"
 #include "poisson.cuh"
 #include <concepts>
 #include <cuda/stream>
 #include <type_traits>
 
 namespace pyro {
-    enum struct RelaxationMethod : unsigned char { Jacobi, WeightedJacobi, RedBlackGaussSeidel, RedBlackSOR };
     enum struct SweepOrder : unsigned char { RedBlack, BlackRed };
     enum struct ColorMapping : unsigned char { CompactX, FullGrid };
 

@@ -3,7 +3,7 @@ export module app.renderer;
 import std;
 import vulkan;
 import app.device;
-import app.scene;
+import pyro.scene;
 import app.volume;
 
 export namespace pyro::app {
@@ -13,12 +13,12 @@ export namespace pyro::app {
         vk::Extent2D size{};
         std::optional<Image> color;
 
-        Renderer(Device& device, Volume& volume, const DomainConfig& domain, vk::Extent2D extent)
+        Renderer(Device& device, Volume& volume, const DomainGeometry& domain, vk::Extent2D extent)
             : device(device),
               volume(volume),
               origin(domain.origin),
               physical_extent(domain.extent),
-              light(device, vk::Extent3D{volume.size / 2, volume.size / 2, volume.size / 2}, vk::Format::eR16Sfloat, vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, false) {
+              light(device, vk::Extent3D{(volume.size.width + 1) / 2, (volume.size.height + 1) / 2, (volume.size.depth + 1) / 2}, vk::Format::eR16Sfloat, vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, false) {
             sampler              = device.logical.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear, .addressModeU = vk::SamplerAddressMode::eClampToEdge, .addressModeV = vk::SamplerAddressMode::eClampToEdge, .addressModeW = vk::SamplerAddressMode::eClampToEdge});
             constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
             constexpr vk::DescriptorSetLayoutBinding bindings[]{{0, vk::DescriptorType::eSampledImage, 1, stage}, {1, vk::DescriptorType::eSampledImage, 1, stage}, {2, vk::DescriptorType::eStorageImage, 1, stage}, {3, vk::DescriptorType::eSampler, 1, stage}, {4, vk::DescriptorType::eStorageImage, 1, stage}};
@@ -46,7 +46,7 @@ export namespace pyro::app {
             device.logical.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet = *descriptors, .dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &output}, {});
         }
 
-        void render(vk::CommandBuffer command, const Camera& camera, Output output) {
+        void render(vk::CommandBuffer command, const usd::Camera& camera, Output output) {
             const auto& o  = origin;
             const auto& e  = physical_extent;
             const float sa = std::sin(camera.azimuth), ca = std::cos(camera.azimuth);
@@ -54,7 +54,7 @@ export namespace pyro::app {
             const float h        = std::tan(camera.vertical_fov * std::numbers::pi_v<float> / 360.f);
             const float w        = h * size.width / size.height;
             const float distance = camera.distance;
-            const Parameters params{{o[0], o[1], o[2], 0.f}, {e[0], e[1], e[2], std::ranges::min(e) / volume.size}, {camera.target[0] + distance * sa * ce, camera.target[1] + distance * se, camera.target[2] + distance * ca * ce, 0.f}, {-sa * ce, -se, -ca * ce, 0.f}, {w * ca, 0.f, -w * sa, 0.f}, {-h * se * sa, h * ce, -h * se * ca, 0.f}, output};
+            const Parameters params{{o[0], o[1], o[2], 0.f}, {e[0], e[1], e[2], std::min({e[0] / volume.size.width, e[1] / volume.size.height, e[2] / volume.size.depth})}, {camera.target[0] + distance * sa * ce, camera.target[1] + distance * se, camera.target[2] + distance * ca * ce, 0.f}, {-sa * ce, -se, -ca * ce, 0.f}, {w * ca, 0.f, -w * sa, 0.f}, {-h * se * sa, h * ce, -h * se * ca, 0.f}, output};
             constexpr auto bind     = vk::PipelineBindPoint::eCompute;
             constexpr auto compute  = vk::PipelineStageFlagBits2::eComputeShader;
             constexpr auto sample   = vk::AccessFlagBits2::eShaderSampledRead;
@@ -66,7 +66,7 @@ export namespace pyro::app {
             if (volume.acquire(command)) {
                 Image::barrier(command, *light.image, vk::ImageLayout::eUndefined, general, compute, sample, compute, write, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);
                 command.bindPipeline(bind, *light_pipeline);
-                command.dispatch((volume.size / 2 + 15) / 16, (volume.size / 2 + 7) / 8, 1);
+                command.dispatch(((volume.size.width + 1) / 2 + 15) / 16, ((volume.size.depth + 1) / 2 + 7) / 8, 1);
                 Image::barrier(command, *light.image, general, general, compute, write, compute, sample, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);
             }
             Image::barrier(command, *color->image, vk::ImageLayout::eUndefined, general, transfer, vk::AccessFlagBits2::eTransferRead, compute, write, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);

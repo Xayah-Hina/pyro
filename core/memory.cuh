@@ -1,5 +1,6 @@
 #ifndef PYRO_CORE_MEMORY_CUH
 #define PYRO_CORE_MEMORY_CUH
+#include "types.cuh"
 #include <cstddef>
 #include <cuda/buffer>
 #include <cuda/memory_pool>
@@ -9,8 +10,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct Storage { Linear, Aligned32, Aligned128, Array };
-
     struct FP16 {
         using Element = unsigned short;
         using Value   = float;
@@ -86,24 +85,22 @@ namespace pyro {
 
     template <typename Format, int nx, int ny, int nz, int alignment, int anchor_x>
     struct Linear {
-        using Element = typename Format::Element;
-
         static constexpr int3 extent{nx, ny, nz};
-        static constexpr int group_size            = alignment == 0 ? 1 : alignment / static_cast<int>(sizeof(Element));
+        static constexpr int group_size            = alignment == 0 ? 1 : alignment / static_cast<int>(sizeof(typename Format::Element));
         static constexpr int stride_x              = 1;
         static constexpr int stride_y              = ((nx + group_size - 1) / group_size) * group_size;
         static constexpr int stride_z              = stride_y * ny;
         static constexpr int prefix                = (group_size - anchor_x % group_size) % group_size;
         static constexpr std::size_t element_count = static_cast<std::size_t>(stride_z) * nz + prefix;
-        static constexpr std::size_t byte_count    = element_count * sizeof(Element);
+        static constexpr std::size_t byte_count    = element_count * sizeof(typename Format::Element);
 
         using ReadView  = LinearView<Format, stride_y, stride_z, false>;
         using WriteView = LinearView<Format, stride_y, stride_z, true>;
 
-        cuda::buffer<Element, cuda::mr::device_accessible> buffer;
+        cuda::buffer<typename Format::Element, cuda::mr::device_accessible> buffer;
 
         Linear(cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            : buffer(cuda::make_buffer<Element>(stream, pool.as_ref(), element_count, cuda::no_init)) {}
+            : buffer(cuda::make_buffer<typename Format::Element>(stream, pool.as_ref(), element_count, cuda::no_init)) {}
         Linear(const Linear&)                = delete;
         Linear& operator=(const Linear&)     = delete;
         Linear(Linear&&) noexcept            = default;
@@ -115,16 +112,14 @@ namespace pyro {
 
     template <typename Format, bool writable>
     struct SurfaceView {
-        using Element = typename Format::Element;
-
         cudaSurfaceObject_t surface;
 
-        __device__ typename Format::Value load(int3 local) const { return Format::decode(surf3Dread<Element>(surface, local.x * static_cast<int>(sizeof(Element)), local.y, local.z)); }
+        __device__ typename Format::Value load(int3 local) const { return Format::decode(surf3Dread<typename Format::Element>(surface, local.x * static_cast<int>(sizeof(typename Format::Element)), local.y, local.z)); }
 
         __device__ void store(int3 local, typename Format::Value value) const
             requires writable
         {
-            surf3Dwrite(Format::encode(value), surface, local.x * static_cast<int>(sizeof(Element)), local.y, local.z);
+            surf3Dwrite(Format::encode(value), surface, local.x * static_cast<int>(sizeof(typename Format::Element)), local.y, local.z);
         }
     };
 

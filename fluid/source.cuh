@@ -1,5 +1,6 @@
 #ifndef PYRO_FLUID_SOURCE_CUH
 #define PYRO_FLUID_SOURCE_CUH
+#include "types.cuh"
 #include "../grid/boundary.cuh"
 #include "../numerics/transfer.cuh"
 #include <algorithm>
@@ -9,9 +10,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct Falloff : unsigned char { Hard, Linear, Smoothstep };
-    enum struct SourceMode : unsigned char { Add, Replace, Maximum, Minimum, Relax, Multiply };
-
     struct SourceBounds {
         float3 center, half_extent;
 

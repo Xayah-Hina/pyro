@@ -1,7 +1,6 @@
 #ifndef PYRO_APP_CUDA_VOLUME_CUH
 #define PYRO_APP_CUDA_VOLUME_CUH
-#include <cstdint>
-#include <cuda_runtime_api.h>
+#include "../solver/simulation.cuh"
 
 namespace pyro {
     struct CudaVolume {
@@ -10,15 +9,16 @@ namespace pyro {
         cudaMipmappedArray_t image{};
         cudaSurfaceObject_t surface{};
         cudaEvent_t begin{}, end{};
-        unsigned size{};
+        int3 extent;
+        void (*convert)(cudaStream_t, FieldView, cudaSurfaceObject_t, int3);
 
         CudaVolume()                             = default;
         CudaVolume(const CudaVolume&)            = delete;
         CudaVolume& operator=(const CudaVolume&) = delete;
         ~CudaVolume();
 
-        void bind(void* allocation, void* timeline, std::uint64_t bytes, unsigned resolution, bool profile);
-        void publish(cudaStream_t stream, const float* values, std::uint64_t released) const;
+        void bind(void* allocation, void* timeline, std::uint64_t bytes, std::array<int, 3> resolution, Location site, bool profile);
+        void publish(cudaStream_t stream, FieldView field, std::uint64_t released) const;
         float elapsed() const;
     };
 }

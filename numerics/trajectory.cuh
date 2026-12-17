@@ -1,5 +1,6 @@
 #ifndef PYRO_NUMERICS_TRAJECTORY_CUH
 #define PYRO_NUMERICS_TRAJECTORY_CUH
+#include "types.cuh"
 #include "sampling.cuh"
 #include "transfer.cuh"
 #include <concepts>
@@ -9,7 +10,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct TraceMethod : unsigned char { Euler, Midpoint, Heun, Kutta3, RK4 };
     enum struct TraceDirection : unsigned char { Forward, Backward };
 
     enum struct TraceEvent : unsigned char { Interior, WallContact, Inflow, Outflow };
@@ -191,12 +191,11 @@ namespace pyro {
                     if constexpr (std::same_as<Point, int3>) return Frame::Sampler::sample(frame.textures, Domain::template index_to_grid<site>(point));
                     else return Frame::Sampler::sample(frame.textures, point);
                 } else if constexpr (std::same_as<Point, int3>) {
-                    using Shift = Transfer<filter == Filter::Trilinear ? 2 : 4>;
                     if constexpr (std::is_void_v<typename Frame::Lattice>) {
                         const cuda::std::array<Boundary<float>, 3> periodic{};
                         const cuda::std::array<BoundaryValues<float>, 3> zero{};
-                        return Shift::template at<site>(frame, point, periodic, zero);
-                    } else return Shift::template at<site>(frame, point, Boundary<float3>{}, BoundaryValues<float3>{});
+                        return Transfer < filter == Filter::Trilinear ? 2 : 4 > ::template at<site>(frame, point, periodic, zero);
+                    } else return Transfer < filter == Filter::Trilinear ? 2 : 4 > ::template at<site>(frame, point, Boundary<float3>{}, BoundaryValues<float3>{});
                 } else return Sampler<filter, true>::sample_periodic(frame, point);
             };
             return interpolate(time, read, current, next...);

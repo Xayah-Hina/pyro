@@ -14,16 +14,15 @@ namespace pyro {
                 if (!*enabled) return;
             if constexpr (guarded)
                 if (!output->active()) return;
-            using Partial = typename Operation::Partial;
-            using Block   = cub::BlockReduce<Partial, threads, cub::BLOCK_REDUCE_WARP_REDUCTIONS>;
+            using Block = cub::BlockReduce<typename Operation::Partial, threads, cub::BLOCK_REDUCE_WARP_REDUCTIONS>;
             __shared__ typename Block::TempStorage storage;
-            Partial local{};
+            typename Operation::Partial local{};
             if constexpr (final) {
                 for (unsigned i = threadIdx.x; i < blocks; i += threads) local += partials[i];
             } else {
                 for (unsigned i = blockIdx.x * threads + threadIdx.x; i < count; i += blocks * threads) op.accumulate(local, i);
             }
-            const auto total = Block(storage).Reduce(local, [](Partial a, const Partial& b) {
+            const auto total = Block(storage).Reduce(local, [](typename Operation::Partial a, const typename Operation::Partial& b) {
                 a += b;
                 return a;
             });

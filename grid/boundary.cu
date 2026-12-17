@@ -5,8 +5,8 @@ namespace pyro {
     template <typename T>
     unsigned Boundary<T>::constraint_mask(Axis axis, const BoundaryValues<T>& values, T& low, T& high) const {
         unsigned mask = 0;
-        auto lo       = cuda::std::bit_cast<Components>(values.at(axis, Side::Low));
-        auto hi       = cuda::std::bit_cast<Components>(values.at(axis, Side::High));
+        auto lo       = cuda::std::bit_cast<cuda::std::array<float, channels>>(values.at(axis, Side::Low));
+        auto hi       = cuda::std::bit_cast<cuda::std::array<float, channels>>(values.at(axis, Side::High));
         for (int c = 0; c < channels; ++c) {
             const auto lower = conditions[c].at(axis, Side::Low);
             const auto upper = conditions[c].at(axis, Side::High);
@@ -25,10 +25,10 @@ namespace pyro {
     }
 
     template <typename T>
-    bool Boundary<T>::reflection(Axis axis, Side side, bool on_grid, float distance, const BoundaryValues<T>& values, Maps& maps) const {
+    bool Boundary<T>::reflection(Axis axis, Side side, bool on_grid, float distance, const BoundaryValues<T>& values, cuda::std::array<Affine, channels>& maps) const {
         const auto mode = extension.at(axis, side);
         if (mode != Extension::Constrained && mode != Extension::Even && mode != Extension::Odd) return false;
-        const auto data = cuda::std::bit_cast<Components>(values.at(axis, side));
+        const auto data = cuda::std::bit_cast<cuda::std::array<float, channels>>(values.at(axis, side));
         for (int c = 0; c < channels; ++c) {
             if (mode == Extension::Constrained) {
                 const auto rule = conditions[c].at(axis, side);

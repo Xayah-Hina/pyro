@@ -14,6 +14,7 @@ namespace pyro {
 
     template <typename FieldType, bool staged>
     struct FieldSlots {
+        using Field = FieldType;
         static constexpr bool stage_coupled = staged;
 
         FieldType* slots;

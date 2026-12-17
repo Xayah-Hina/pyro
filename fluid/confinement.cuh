@@ -27,23 +27,21 @@ namespace pyro {
 
             template <Axis axis>
             __device__ static int3 cell(int3 p) {
-                using Direction = FieldAxis<Cell, axis>;
-                int& i          = Direction::component(p);
-                if constexpr (Direction::periodic) i = i < 0 ? Direction::length - 1 : i == Direction::length ? 0 : i;
-                else i = min(max(i, 0), Direction::length - 1);
+                int& i = FieldAxis<Cell, axis>::component(p);
+                if constexpr (FieldAxis<Cell, axis>::periodic) i = i < 0 ? FieldAxis<Cell, axis>::length - 1 : i == FieldAxis<Cell, axis>::length ? 0 : i;
+                else i = min(max(i, 0), FieldAxis<Cell, axis>::length - 1);
                 return p;
             }
 
             __device__ float3 curl(int3 index) const {
                 const auto slope = [&]<Axis axis, Axis component>(auto face) {
-                    using Normal = FieldAxis<Cell, component>;
                     return Difference<2>::template first<Placement::Collocated, false>(
                         [&](int delta) {
                             int3 p = index;
                             FieldAxis<Cell, axis>::component(p) += delta;
                             return Transfer<2>::template stencil<decltype(face)::Lattice::location, Location::Cell>(cell<axis>(p), [&](int3 q) {
-                                if constexpr (Normal::periodic)
-                                    if (Normal::component(q) == Normal::length) Normal::component(q) = 0;
+                                if constexpr (FieldAxis<Cell, component>::periodic)
+                                    if (FieldAxis<Cell, component>::component(q) == FieldAxis<Cell, component>::length) FieldAxis<Cell, component>::component(q) = 0;
                                 return face.load(q);
                             });
                         },
@@ -108,13 +106,11 @@ namespace pyro {
 
         template <typename Faces>
         auto prepare(Faces faces, std::byte* workspace, cuda::stream_ref stream) const {
-            using Sample          = detail::ConfinementField<storage, Faces>;
-            using Domain          = typename Faces::FieldType::Domain;
-            constexpr auto n      = Domain::resolution;
+            constexpr auto n      = Faces::FieldType::Domain::resolution;
             constexpr auto b      = Block3D<32, 4, 2>::threads;
             constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
-            const float h         = reference_length.value_or(Domain::isotropic ? Domain::spacing.x : std::cbrt(Domain::cell_volume));
-            Sample sample{faces, {{reinterpret_cast<typename Sample::Cell::Format::Element*>(workspace)}}, strength * h, epsilon};
+            const float h         = reference_length.value_or(Faces::FieldType::Domain::isotropic ? Faces::FieldType::Domain::spacing.x : std::cbrt(Faces::FieldType::Domain::cell_volume));
+            detail::ConfinementField<storage, Faces> sample{faces, {{reinterpret_cast<typename detail::ConfinementField<storage, Faces>::Cell::Format::Element*>(workspace)}}, strength * h, epsilon};
             detail::compute_vorticity<<<blocks, b, 0, stream.get()>>>(sample);
             return sample;
         }

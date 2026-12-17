@@ -124,7 +124,6 @@ namespace pyro {
 
             const int3 index = Block3D<32, 4, 2>::index();
             if (!Block3D<32, 4, 2>::contains(index, Op::Domain::resolution)) return;
-            using Lattice                 = typename Read::Lattice;
             constexpr bool collocated     = !std::is_null_pointer_v<Cells>;
             constexpr bool cache_pressure = collocated && Op::periodic == PeriodicAxes::XYZ;
             int base{};
@@ -135,12 +134,12 @@ namespace pyro {
             }
 
             const auto correct = [&]<Axis axis>(auto face) -> float {
-                using Geometry = FieldAxis<Lattice, axis>;
+                using Geometry = FieldAxis<typename Read::Lattice, axis>;
                 const int i    = Geometry::component(index);
                 if constexpr (cache_pressure) {
                     constexpr int radius = Difference<Op::accuracy>::radius + Transfer<order>::radius - 1;
                     constexpr auto site  = decltype(face)::Lattice::location;
-                    constexpr int stride = axis == Axis::X ? 1 : axis == Axis::Y ? Lattice::Memory::stride_y : Lattice::Memory::stride_z;
+                    constexpr int stride = axis == Axis::X ? 1 : axis == Axis::Y ? Read::Lattice::Memory::stride_y : Read::Lattice::Memory::stride_z;
                     float samples[2 * radius + 1];
                     samples[radius] = center;
 #pragma unroll
@@ -279,11 +278,10 @@ namespace pyro {
             if constexpr (axes != PeriodicAxes::XYZ) {
                 const auto normal  = boundary.velocity_values(values);
                 const auto prepare = [&]<Axis axis>(auto face) {
-                    using Geometry = FieldAxis<typename decltype(face)::Lattice, axis>;
-                    if constexpr (!Geometry::periodic) {
+                    if constexpr (!FieldAxis<typename decltype(face)::Lattice, axis>::periodic) {
                         const unsigned fixed = (boundary.fixed >> (2 * static_cast<int>(axis))) & 3u;
                         if (!fixed) return;
-                        constexpr int count = Domain::template index_box<Location::Cell>(PeriodicAxes::None).size() / Geometry::length;
+                        constexpr int count = Domain::template index_box<Location::Cell>(PeriodicAxes::None).size() / FieldAxis<typename decltype(face)::Lattice, axis>::length;
                         detail::constrain_normal_faces<axis><<<(count + 255) / 256, 256, 0, stream.get()>>>(face, fixed, normal.at(axis, Side::Low), normal.at(axis, Side::High));
                     }
                 };

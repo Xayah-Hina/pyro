@@ -8,18 +8,27 @@ import std;
 import vulkan;
 import app.device;
 
+export namespace pyro {
+    using ::pyro::DomainGeometry;
+    using ::pyro::Metrics;
+    using ::pyro::Simulation;
+    using ::pyro::VectorLayout;
+}
+
 export namespace pyro::app {
     struct Volume {
-        const unsigned size;
+        const vk::Extent3D size;
         Image density;
         vk::raii::Semaphore timeline{nullptr};
         std::uint64_t ready{}, submitted{};
         CudaVolume cuda;
 
-        Volume(Device& device, unsigned resolution, bool profile)
-            : size(resolution),
-              density(device, vk::Extent3D{size, size, size}, vk::Format::eR16Sfloat, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage, true),
+        Volume(Device& device, const Simulation& simulation, unsigned field, bool profile)
+            : size{unsigned(simulation.domain.resolution[0]), unsigned(simulation.domain.resolution[1]), unsigned(simulation.domain.resolution[2])},
+              density(device, size, vk::Format::eR16Sfloat, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage, true),
               device(device),
+              stream(simulation.stream),
+              source(simulation.fields[field]),
               release(device.command()) {
             vk::ExportSemaphoreCreateInfo share{.handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32};
             const vk::SemaphoreTypeCreateInfo type{.pNext = &share, .semaphoreType = vk::SemaphoreType::eTimeline};
@@ -29,14 +38,14 @@ export namespace pyro::app {
             release.end();
             const std::unique_ptr<void, decltype(&CloseHandle)> memory(device.logical.getMemoryWin32HandleKHR({.memory = *density.memory, .handleType = Image::handle_type}), CloseHandle);
             const std::unique_ptr<void, decltype(&CloseHandle)> semaphore(device.logical.getSemaphoreWin32HandleKHR({.semaphore = *timeline, .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32}), CloseHandle);
-            cuda.bind(memory.get(), semaphore.get(), density.bytes, size, profile);
+            cuda.bind(memory.get(), semaphore.get(), density.bytes, simulation.domain.resolution, source.read().site, profile);
         }
 
-        void publish(cudaStream_t stream, const float* field) {
+        void publish() {
             const vk::CommandBufferSubmitInfo submit{.commandBuffer = *release};
             const vk::SemaphoreSubmitInfo signal{.semaphore = *timeline, .value = ready + 1, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
             device.queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &submit, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal});
-            cuda.publish(stream, field, ready + 1);
+            cuda.publish(stream, source.read(), ready + 1);
             ready += 2;
         }
 
@@ -48,6 +57,8 @@ export namespace pyro::app {
 
     private:
         Device& device;
+        cudaStream_t stream;
+        const SimulationField& source;
         vk::raii::CommandBuffer release;
     };
 }

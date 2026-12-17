@@ -1,5 +1,6 @@
 #ifndef PYRO_FLUID_FLUX_CUH
 #define PYRO_FLUID_FLUX_CUH
+#include "types.cuh"
 #include "../core/reduction.cuh"
 #include "../grid/control_volume.cuh"
 #include "../grid/vector_field.cuh"
@@ -14,9 +15,6 @@
 
 namespace pyro {
     enum struct FluxStorage : unsigned char { Recomputed, Stored };
-    enum struct FaceIntegration : unsigned char { Product, Transverse };
-    enum struct FluxLimit : unsigned char { None, Positive, Bounded };
-    enum struct Convection : unsigned char { Conservative, Advective, Skew };
 
     struct FluxBoundary {
         BoundaryValues<float> exterior{};
@@ -45,9 +43,8 @@ namespace pyro {
 
     template <typename Lattice, Axis axis>
     struct Interface {
-        using Volume                = ControlVolume<Lattice>;
         using Geometry              = FieldAxis<Lattice, axis>;
-        static constexpr auto n     = Volume::n;
+        static constexpr auto n     = ControlVolume<Lattice>::n;
         static constexpr auto shape = [] {
             auto dims = n;
             if constexpr (!Geometry::periodic) ++Geometry::component(dims);
@@ -57,7 +54,7 @@ namespace pyro {
 
         __device__ static int offset(int3 p) { return p.x + shape.x * (p.y + shape.y * p.z); }
 
-        __device__ static int3 right(int3 p) { return Volume::template shift<axis>(p, 1); }
+        __device__ static int3 right(int3 p) { return ControlVolume<Lattice>::template shift<axis>(p, 1); }
 
         template <typename Faces>
         __device__ static float velocity(Faces faces, int3 p) {
@@ -88,8 +85,8 @@ namespace pyro {
             const float center = velocity(faces, p);
             if constexpr (order == 4) {
                 static_assert(Lattice::location == Location::Cell && Lattice::periodic == PeriodicAxes::XYZ);
-                const float a = velocity(faces, Volume::template shift<axis>(p, -1));
-                const float b = velocity(faces, Volume::template shift<axis>(p, 1));
+                const float a = velocity(faces, ControlVolume<Lattice>::template shift<axis>(p, -1));
+                const float b = velocity(faces, ControlVolume<Lattice>::template shift<axis>(p, 1));
                 return center + ((center - a) + (center - b)) / 24.f;
             } else return center;
         }
@@ -103,14 +100,13 @@ namespace pyro {
 
         template <typename Lattice>
         struct Workspace {
-            using Volume                            = ControlVolume<Lattice>;
             static constexpr auto x                 = Interface<Lattice, Axis::X>::bytes;
             static constexpr auto y                 = Interface<Lattice, Axis::Y>::bytes;
             static constexpr auto z                 = Interface<Lattice, Axis::Z>::bytes;
             static constexpr std::size_t flux_bytes = storage == FluxStorage::Stored ? x + y + z : 0;
             static constexpr std::size_t alignment  = alignof(float2);
-            static constexpr std::size_t byte_count = flux_bytes + (limit == FluxLimit::None ? 0 : 2 * Volume::bytes);
-            using Reduction                         = TransformReduce<Volume::count, 256, 4096>;
+            static constexpr std::size_t byte_count = flux_bytes + (limit == FluxLimit::None ? 0 : 2 * ControlVolume<Lattice>::bytes);
+            using Reduction                         = TransformReduce<ControlVolume<Lattice>::count, 256, 4096>;
 
             std::byte* data;
 
@@ -122,7 +118,7 @@ namespace pyro {
                 return reinterpret_cast<float*>(data + offset)[Interface<Lattice, axis>::offset(p)];
             }
 
-            __device__ float2& ratio(int3 p) const { return reinterpret_cast<float2*>(data + flux_bytes)[p.x + Volume::n.x * (p.y + Volume::n.y * p.z)]; }
+            __device__ float2& ratio(int3 p) const { return reinterpret_cast<float2*>(data + flux_bytes)[p.x + ControlVolume<Lattice>::n.x * (p.y + ControlVolume<Lattice>::n.y * p.z)]; }
         };
 
         template <typename Read, typename Faces>
@@ -258,10 +254,9 @@ namespace pyro {
             template <typename T>
             __device__ static void run(int3 p, T op) {
                 const auto save = [&]<Axis axis>() {
-                    using Geometry                 = FieldAxis<typename T::Lattice, axis>;
                     op.work.template flux<axis>(p) = op.template face<axis, false>(p);
-                    if constexpr (!Geometry::periodic)
-                        if (Geometry::component(p) == Geometry::count - 1) {
+                    if constexpr (!FieldAxis<typename T::Lattice, axis>::periodic)
+                        if (FieldAxis<typename T::Lattice, axis>::component(p) == FieldAxis<typename T::Lattice, axis>::count - 1) {
                             const auto q                   = Interface<typename T::Lattice, axis>::right(p);
                             op.work.template flux<axis>(q) = op.template face<axis, false>(q);
                         }
@@ -321,15 +316,13 @@ namespace pyro {
 
         template <typename Old, typename Read, typename Write, typename Faces>
         static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, Budget* budget, float decay) {
-            using Lattice = typename Read::Lattice;
-            using Volume  = ControlVolume<Lattice>;
-            static_assert(Lattice::location == Write::Lattice::location && Lattice::location == Old::Lattice::location);
-            static_assert(Lattice::periodic == Faces::FieldType::periodic && std::same_as<typename Lattice::Domain, typename Faces::FieldType::Domain>);
+            static_assert(Read::Lattice::location == Write::Lattice::location && Read::Lattice::location == Old::Lattice::location);
+            static_assert(Read::Lattice::periodic == Faces::FieldType::periodic && std::same_as<typename Read::Lattice::Domain, typename Faces::FieldType::Domain>);
             const Transport<Read, Faces> op{src, faces, bc, {scratch}};
-            if constexpr (storage == FluxStorage::Stored) Volume::template launch<Store>(stream, op);
-            if constexpr (limit != FluxLimit::None) Volume::template launch<Ratios>(stream, op, dt, decay);
-            if (budget) Workspace<Lattice>::Reduction::template apply<false>(op, budget, scratch + Workspace<Lattice>::byte_count, stream, nullptr);
-            Volume::template launch<Update>(stream, op, initial, dst, stage, dt);
+            if constexpr (storage == FluxStorage::Stored) ControlVolume<typename Read::Lattice>::template launch<Store>(stream, op);
+            if constexpr (limit != FluxLimit::None) ControlVolume<typename Read::Lattice>::template launch<Ratios>(stream, op, dt, decay);
+            if (budget) Workspace<typename Read::Lattice>::Reduction::template apply<false>(op, budget, scratch + Workspace<typename Read::Lattice>::byte_count, stream, nullptr);
+            ControlVolume<typename Read::Lattice>::template launch<Update>(stream, op, initial, dst, stage, dt);
         }
 
         template <Integration method, typename Lattice>
@@ -338,17 +331,21 @@ namespace pyro {
         }
 
         template <Integration method, typename Read, typename Write, typename Faces>
-        static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, Budget* budget) {
+        static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary, Budget* budget) {
             static_assert(limit == FluxLimit::None || method != Integration::Midpoint);
             constexpr int count = Stage::count(method);
-            if constexpr (count == 1) apply(src, src, dst, faces, Stage::at(method, 0), dt, scratch, stream, bc, budget, 0.f);
+            const auto bc = [&](int index) {
+                if constexpr (std::same_as<std::remove_cvref_t<decltype(boundary)>, FluxBoundary>) return boundary;
+                else return boundary(Stage::at(method, index).input);
+            };
+            if constexpr (count == 1) apply(src, src, dst, faces, Stage::at(method, 0), dt, scratch, stream, bc(0), budget, 0.f);
             else {
                 typename ControlVolume<typename Read::Lattice>::Scalar::WriteView temp{{reinterpret_cast<float*>(scratch)}};
                 auto* work = scratch + ControlVolume<typename Read::Lattice>::bytes;
-                if constexpr (count == 3) apply(src, src, dst, faces, Stage::at(method, 0), dt, work, stream, bc, budget, 0.f);
-                if constexpr (count == 3) apply(src, dst, temp, faces, Stage::at(method, 1), dt, work, stream, bc, budget ? budget + 1 : nullptr, 0.f);
-                else apply(src, src, temp, faces, Stage::at(method, 0), dt, work, stream, bc, budget, 0.f);
-                apply(src, temp, dst, faces, Stage::at(method, count - 1), dt, work, stream, bc, budget ? budget + count - 1 : nullptr, 0.f);
+                if constexpr (count == 3) apply(src, src, dst, faces, Stage::at(method, 0), dt, work, stream, bc(0), budget, 0.f);
+                if constexpr (count == 3) apply(src, dst, temp, faces, Stage::at(method, 1), dt, work, stream, bc(1), budget ? budget + 1 : nullptr, 0.f);
+                else apply(src, src, temp, faces, Stage::at(method, 0), dt, work, stream, bc(0), budget, 0.f);
+                apply(src, temp, dst, faces, Stage::at(method, count - 1), dt, work, stream, bc(count - 1), budget ? budget + count - 1 : nullptr, 0.f);
             }
         }
     };

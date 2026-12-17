@@ -1,5 +1,6 @@
 #ifndef PYRO_FLUID_DIFFUSION_CUH
 #define PYRO_FLUID_DIFFUSION_CUH
+#include "types.cuh"
 #include "../grid/control_volume.cuh"
 #include "../grid/vector_field.cuh"
 #include "../numerics/helmholtz.cuh"
@@ -15,8 +16,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct DiffusionMethod : unsigned char { Explicit, BackwardEuler, CrankNicolson };
-
     struct DiffusionBoundary {
         BoundaryConditions conditions{};
         BoundaryValues<float> start{}, end{};
@@ -78,11 +77,9 @@ namespace pyro {
 
         template <typename Lattice>
         struct Solution {
-            using ReadView  = typename ControlVolume<Lattice>::Scalar::ReadView;
-            using WriteView = typename ControlVolume<Lattice>::Scalar::WriteView;
             float* data;
-            ReadView read_view() const { return {{data}}; }
-            WriteView write_view() const { return {{data}}; }
+            typename ControlVolume<Lattice>::Scalar::ReadView read_view() const { return {{data}}; }
+            typename ControlVolume<Lattice>::Scalar::WriteView write_view() const { return {{data}}; }
         };
 
         float coefficient;
@@ -121,16 +118,15 @@ namespace pyro {
 
         template <typename Read, typename Write, typename Iterations, typename Balance>
         void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, Iterations budget, Report* report, float from, float to, Balance exchange) const {
-            using Lattice     = typename Read::Lattice;
-            using Work        = Workspace<Lattice>;
+            using Work        = Workspace<typename Read::Lattice>;
             const float scale = coefficient * dt;
-            const Helmholtz<Lattice, order> matrix{boundary.conditions, theta * scale};
-            const Solution<Lattice> rhs{reinterpret_cast<float*>(scratch)};
+            const Helmholtz<typename Read::Lattice, order> matrix{boundary.conditions, theta * scale};
+            const Solution<typename Read::Lattice> rhs{reinterpret_cast<float*>(scratch)};
             float* inverse = nullptr;
             if constexpr (cached) inverse = reinterpret_cast<float*>(scratch + Work::inverse_offset);
             const DiffusionBoundary bc{boundary.conditions, boundary.at(from), boundary.at(to)};
             Work::Volume::template launch<Assemble>(stream, src, rhs.write_view(), matrix, scale, bc.start, bc.end, inverse);
-            Solution<Lattice> x{reinterpret_cast<float*>(scratch + Work::solution_offset)};
+            Solution<typename Read::Lattice> x{reinterpret_cast<float*>(scratch + Work::solution_offset)};
             if constexpr (implicit) {
                 typename Work::Solver::Workspace work(scratch + Work::solver_offset);
                 const auto solve = [&](auto diagonal) {
@@ -140,11 +136,11 @@ namespace pyro {
                         Work::Solver::template solve_until<solver, InitialGuess::Zero, MultigridProjection::Fused>(matrix, rhs.read_view(), x, work, budget, *report, stream, diagonal);
                     }
                 };
-                if constexpr (cached) solve(Solution<Lattice>{inverse}.read_view());
+                if constexpr (cached) solve(Solution<typename Read::Lattice>{inverse}.read_view());
                 else solve(nullptr);
             }
             if constexpr (!std::is_null_pointer_v<Balance>) {
-                const Exchange<Read, typename Solution<Lattice>::ReadView> op{src, x.read_view(), bc, coefficient};
+                const Exchange<Read, decltype(x.read_view())> op{src, x.read_view(), bc, coefficient};
                 Work::Reduction::template apply<false>(op, exchange, scratch + Work::byte_count, stream, nullptr);
             }
             Work::Volume::template launch<Copy>(stream, x.read_view(), dst);
@@ -178,20 +174,19 @@ namespace pyro {
         template <typename Read, typename Solved>
         struct Exchange {
             using Partial = Budget;
-            using Lattice = typename Read::Lattice;
             Read old;
             Solved next;
             DiffusionBoundary boundary;
             float coefficient;
 
             __device__ void accumulate(Budget& sum, unsigned i) const {
-                static_assert(Lattice::location == Location::Cell);
-                const int3 p        = ControlVolume<Lattice>::index(i);
-                const double volume = Lattice::Domain::cell_volume;
+                static_assert(Read::Lattice::location == Location::Cell);
+                const int3 p        = ControlVolume<typename Read::Lattice>::index(i);
+                const double volume = Read::Lattice::Domain::cell_volume;
                 const double q      = old.load(p);
                 sum.mass += q * volume;
                 const auto direction = [&]<Axis axis>(double& low, double& high) {
-                    using Geometry = FieldAxis<Lattice, axis>;
+                    using Geometry = FieldAxis<typename Read::Lattice, axis>;
                     if constexpr (!Geometry::periodic) {
                         const auto flux = [&](Side side) {
                             const auto rule    = boundary.conditions.at(axis, side);

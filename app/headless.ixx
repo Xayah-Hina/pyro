@@ -7,26 +7,26 @@ export module app.headless;
 
 import std;
 import vulkan;
-import app.scene;
+import pyro.scene;
 import app.device;
 import app.volume;
 import app.renderer;
 
 export namespace pyro::app {
     struct Headless {
-        static void run(Simulation& simulation, const Scene& scene, const wchar_t* path) {
+        static void run(Simulation& simulation, const usd::ViewConfig& settings, const wchar_t* path) {
             Device device(simulation.uuid, false);
-            Volume volume(device, scene.simulation.domain.resolution[0], false);
+            Volume volume(device, simulation, settings.field, false);
             constexpr vk::Extent2D extent{1280, 720};
-            Renderer renderer(device, volume, scene.simulation.domain, extent);
-            simulation.advance(scene.steps);
-            volume.publish(simulation.stream, simulation.fields[scene.field][simulation.current]);
+            Renderer renderer(device, volume, simulation.domain, extent);
+            simulation.advance(simulation.stop);
+            volume.publish();
             constexpr std::uint32_t bytes = extent.width * extent.height * 4;
             vk::raii::DeviceMemory memory{nullptr};
             vk::raii::Buffer readback{nullptr};
             auto command = device.command();
             command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-            renderer.render(*command, scene.camera, Output::StraightAlpha);
+            renderer.render(*command, settings.camera, Output::StraightAlpha);
             if (path) {
                 renderer.prepare_transfer(*command);
                 readback                = device.logical.createBuffer({.size = bytes, .usage = vk::BufferUsageFlagBits::eTransferDst});

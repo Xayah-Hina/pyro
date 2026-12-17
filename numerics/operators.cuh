@@ -48,10 +48,9 @@ namespace pyro {
 
         template <Axis axis, Placement placement, typename View, typename... BC>
         __device__ static auto derivative(View field, int3 index, const BC&... bc) {
-            using Geometry   = FieldAxis<typename View::Lattice, axis>;
-            constexpr int lo = Scheme::template lower<placement, Geometry::on_grid>;
-            constexpr int hi = Scheme::template upper<placement, Geometry::on_grid>;
-            return line<axis, lo, hi>(field, index, [](const auto& read) { return Scheme::template first<placement, Geometry::on_grid>(read, 1.f / Geometry::spacing); }, bc...);
+            constexpr int lo = Scheme::template lower<placement, FieldAxis<typename View::Lattice, axis>::on_grid>;
+            constexpr int hi = Scheme::template upper<placement, FieldAxis<typename View::Lattice, axis>::on_grid>;
+            return line<axis, lo, hi>(field, index, [](const auto& read) { return Scheme::template first<placement, FieldAxis<typename View::Lattice, axis>::on_grid>(read, 1.f / FieldAxis<typename View::Lattice, axis>::spacing); }, bc...);
         }
 
         template <Axis axis, typename View, typename... BC>
@@ -62,14 +61,13 @@ namespace pyro {
         template <Axis axis, Axis other, Placement placement, Placement other_placement, typename View, typename... BC>
             requires (axis != other)
         __device__ static auto mixed_derivative(View field, int3 index, const BC&... bc) {
-            using Geometry = FieldAxis<typename View::Lattice, axis>;
-            return Scheme::template first<placement, Geometry::on_grid>(
+            return Scheme::template first<placement, FieldAxis<typename View::Lattice, axis>::on_grid>(
                 [&](int delta) {
                     int3 p = index;
-                    Geometry::component(p) += delta;
+                    FieldAxis<typename View::Lattice, axis>::component(p) += delta;
                     return derivative<other, other_placement>(field, p, bc...);
                 },
-                1.f / Geometry::spacing);
+                1.f / FieldAxis<typename View::Lattice, axis>::spacing);
         }
 
         template <typename View, typename... BC>
@@ -184,19 +182,17 @@ namespace pyro {
     private:
         template <Axis axis, int lo, int hi, typename View, typename Apply, typename... BC>
         __device__ static auto line(View field, int3 index, const Apply& apply, const BC&... bc) {
-            using Lattice  = typename View::Lattice;
-            using Geometry = FieldAxis<Lattice, axis>;
             if constexpr (sizeof...(BC) != 0) {
-                constexpr auto n = Lattice::active_box.extent;
+                constexpr auto n = View::Lattice::active_box.extent;
                 int3 start       = index;
                 int3 end         = index;
-                Geometry::component(start) -= lo;
-                Geometry::component(end) += hi;
+                FieldAxis<typename View::Lattice, axis>::component(start) -= lo;
+                FieldAxis<typename View::Lattice, axis>::component(end) += hi;
                 if (start.x < 0 || start.y < 0 || start.z < 0 || end.x >= n.x || end.y >= n.y || end.z >= n.z) {
                     const auto extended = [&](const auto& boundary, const auto& values) {
                         return apply([&](int delta) {
                             int3 p = index;
-                            Geometry::component(p) += delta;
+                            FieldAxis<typename View::Lattice, axis>::component(p) += delta;
                             return boundary.load(field, p, values);
                         });
                     };
@@ -205,13 +201,13 @@ namespace pyro {
             }
 
             if constexpr (requires { field.memory.data; }) {
-                constexpr int stride = axis == Axis::X ? 1 : axis == Axis::Y ? Lattice::Memory::stride_y : Lattice::Memory::stride_z;
+                constexpr int stride = axis == Axis::X ? 1 : axis == Axis::Y ? View::Lattice::Memory::stride_y : View::Lattice::Memory::stride_z;
                 const int base       = field.offset(index);
                 return apply([&](int delta) { return field.memory.load(base + delta * stride); });
             } else {
                 return apply([&](int delta) {
                     int3 p = index;
-                    Geometry::component(p) += delta;
+                    FieldAxis<typename View::Lattice, axis>::component(p) += delta;
                     return field.load(p);
                 });
             }
@@ -226,11 +222,10 @@ namespace pyro {
         template <bool composed, typename View, typename... BC>
         __device__ static auto sum_second(View field, int3 index, const BC&... bc) {
             constexpr int channels = sizeof(typename View::FieldType::Value) / sizeof(float);
-            using Components       = cuda::std::array<float, channels>;
-            const auto x           = cuda::std::bit_cast<Components>(second<Axis::X, composed>(field, index, bc...));
-            const auto y           = cuda::std::bit_cast<Components>(second<Axis::Y, composed>(field, index, bc...));
-            const auto z           = cuda::std::bit_cast<Components>(second<Axis::Z, composed>(field, index, bc...));
-            Components sum;
+            const auto x           = cuda::std::bit_cast<cuda::std::array<float, channels>>(second<Axis::X, composed>(field, index, bc...));
+            const auto y           = cuda::std::bit_cast<cuda::std::array<float, channels>>(second<Axis::Y, composed>(field, index, bc...));
+            const auto z           = cuda::std::bit_cast<cuda::std::array<float, channels>>(second<Axis::Z, composed>(field, index, bc...));
+            cuda::std::array<float, channels> sum;
 #pragma unroll
             for (int c = 0; c < channels; ++c) sum[c] = x[c] + y[c] + z[c];
             return cuda::std::bit_cast<typename View::FieldType::Value>(sum);

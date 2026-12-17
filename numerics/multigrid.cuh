@@ -46,7 +46,6 @@ namespace pyro {
         template <int level>
         using Mean = CellMean<Level<level>, T, 256, 4096>;
 
-        using Beta                 = typename Operator<0>::Beta;
         static constexpr int ratio = 1 << (levels - 1);
         static_assert(Domain::resolution.x % ratio == 0 && Domain::resolution.y % ratio == 0 && Domain::resolution.z % ratio == 0);
         static_assert(Smoother::jacobi || detail::RedBlackOperator<Operator<levels - 1>>);
@@ -81,13 +80,13 @@ namespace pyro {
             requires std::is_void_v<Coefficient>
             : op(conditions),
               smoothing(smoothing),
-              coarse(make_coarse(conditions, Beta{}, Indices{})) {}
+              coarse(make_coarse(conditions, typename Operator<0>::Beta{}, std::make_index_sequence<levels - 1>{})) {}
 
         constexpr Multigrid(const BoundaryConditions& conditions, float beta, Smoothing smoothing)
             requires std::same_as<Coefficient, float>
             : op(conditions, beta),
               smoothing(smoothing),
-              coarse(make_coarse(conditions, beta, Indices{})) {}
+              coarse(make_coarse(conditions, beta, std::make_index_sequence<levels - 1>{})) {}
 
         template <InitialGuess guess, detail::PoissonCell<Domain, axes, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
         void solve_fixed(Rhs rhs, FieldType& solution, Workspace work, FixedBudget budget, Report* report, cuda::stream_ref stream) const {
@@ -176,24 +175,22 @@ namespace pyro {
         };
 
     private:
-        using Indices = std::make_index_sequence<levels - 1>;
-
         template <int level>
         struct CoarseLevel {
             Operator<level> op;
             Intergrid<Level<level - 1>, Level<level>, axes, interpolation> transfer;
 
-            constexpr CoarseLevel(const BoundaryConditions& conditions, Beta beta)
+            constexpr CoarseLevel(const BoundaryConditions& conditions, typename Operator<0>::Beta beta)
                 : op(conditions, beta),
                   transfer(conditions) {}
         };
 
         template <std::size_t... i>
-        static constexpr auto make_coarse(const BoundaryConditions& conditions, Beta beta, std::index_sequence<i...>) {
+        static constexpr auto make_coarse(const BoundaryConditions& conditions, typename Operator<0>::Beta beta, std::index_sequence<i...>) {
             return std::tuple{CoarseLevel<static_cast<int>(i) + 1>{conditions, beta}...};
         }
 
-        const decltype(make_coarse({}, Beta{}, Indices{})) coarse;
+        const decltype(make_coarse({}, typename Operator<0>::Beta{}, std::make_index_sequence<levels - 1>{})) coarse;
 
         template <bool zero, typename Rhs, typename Write, typename Guard>
         void fine_cycle(Rhs rhs, Write solution, Workspace work, const T* rhs_mean, cuda::stream_ref stream, Guard enabled) const {
