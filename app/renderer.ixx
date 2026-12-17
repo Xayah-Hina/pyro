@@ -51,10 +51,11 @@ export namespace pyro::app {
             const auto& e  = physical_extent;
             const float sa = std::sin(camera.azimuth), ca = std::cos(camera.azimuth);
             const float se = std::sin(camera.elevation), ce = std::cos(camera.elevation);
+            const float sr = std::sin(camera.roll), cr = std::cos(camera.roll);
             const float h        = std::tan(camera.vertical_fov * std::numbers::pi_v<float> / 360.f);
             const float w        = h * size.width / size.height;
             const float distance = camera.distance;
-            const Parameters params{{o[0], o[1], o[2], 0.f}, {e[0], e[1], e[2], std::min({e[0] / volume.size.width, e[1] / volume.size.height, e[2] / volume.size.depth})}, {camera.target[0] + distance * sa * ce, camera.target[1] + distance * se, camera.target[2] + distance * ca * ce, 0.f}, {-sa * ce, -se, -ca * ce, 0.f}, {w * ca, 0.f, -w * sa, 0.f}, {-h * se * sa, h * ce, -h * se * ca, 0.f}, output};
+            const Parameters params{{o[0], o[1], o[2], 0.f}, {e[0], e[1], e[2], std::min({e[0] / volume.size.width, e[1] / volume.size.height, e[2] / volume.size.depth})}, {camera.target[0] + distance * sa * ce, camera.target[1] + distance * se, camera.target[2] + distance * ca * ce, 0.f}, {-sa * ce, -se, -ca * ce, 0.f}, {w * (cr * ca - sr * se * sa), w * sr * ce, -w * (cr * sa + sr * se * ca), 0.f}, {-h * (sr * ca + cr * se * sa), h * cr * ce, h * (sr * sa - cr * se * ca), 0.f}, output};
             constexpr auto bind     = vk::PipelineBindPoint::eCompute;
             constexpr auto compute  = vk::PipelineStageFlagBits2::eComputeShader;
             constexpr auto sample   = vk::AccessFlagBits2::eShaderSampledRead;

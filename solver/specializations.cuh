@@ -6,28 +6,6 @@
 #include <tuple>
 
 namespace pyro::compiled {
-    enum struct PressureMethod { Multigrid, CG, DiagonalPCG, CachedDiagonalPCG, MGPCG };
-
-    struct PressureSolver {
-        PressureMethod method;
-        Precision reduction;
-        InitialGuess guess;
-        int levels;
-        IntergridMethod interpolation;
-        RelaxationMethod smoother;
-        Precision inner;
-        constexpr bool operator==(const PressureSolver&) const = default;
-    };
-
-    struct DiffusionScheme {
-        DiffusionMethod method;
-        KrylovMethod solver;
-        Precision reduction;
-        bool staged;
-        Splitting splitting;
-        constexpr bool operator==(const DiffusionScheme&) const = default;
-    };
-
     struct Source {
         Shape shape;
         Falloff falloff;
@@ -58,11 +36,11 @@ namespace pyro::compiled {
     template <>
     struct Pressure<Matrix> {
         static constexpr std::array solvers{
-            PressureSolver{.method = PressureMethod::CG, .reduction = Precision::Double, .guess = InitialGuess::Existing},
-            PressureSolver{.method = PressureMethod::DiagonalPCG, .reduction = Precision::Double, .guess = InitialGuess::Existing},
-            PressureSolver{.method = PressureMethod::CachedDiagonalPCG, .reduction = Precision::Double, .guess = InitialGuess::Existing},
-            PressureSolver{.method = PressureMethod::Multigrid, .reduction = Precision::Double, .guess = InitialGuess::Existing, .levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .inner = Precision::Double},
-            PressureSolver{.method = PressureMethod::MGPCG, .reduction = Precision::Double, .guess = InitialGuess::Existing, .levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .inner = Precision::Double},
+            PressureScheme{.method = LinearMethod::CG, .reduction = Precision::Double},
+            PressureScheme{.method = LinearMethod::DiagonalPCG, .reduction = Precision::Double},
+            PressureScheme{.method = LinearMethod::CachedDiagonalPCG, .reduction = Precision::Double},
+            PressureScheme{.method = LinearMethod::Multigrid, .reduction = Precision::Double, .multigrid = MultigridScheme{.levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .reduction = Precision::Double}},
+            PressureScheme{.method = LinearMethod::MGPCG, .reduction = Precision::Double, .multigrid = MultigridScheme{.levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .reduction = Precision::Double}},
         };
     };
 

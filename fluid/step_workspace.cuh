@@ -8,14 +8,15 @@
 
 namespace pyro {
     struct StepWorkspace {
-        std::size_t velocity{}, faces{}, force{}, coupled{}, passive{}, projection{}, diffusion{}, face_viscosity{};
+        std::size_t bytes{};
         cuda::buffer<std::byte, cuda::mr::device_accessible> storage;
 
         StepWorkspace(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : storage(stream, pool.as_ref()) {}
 
-        std::size_t prepare(bool independent, cuda::stream_ref stream, cuda::device_memory_pool& pool) {
-            const auto bytes = std::max({velocity, faces, force, coupled, passive, projection, diffusion, independent ? face_viscosity : 0});
+        void require(std::size_t size) { bytes = std::max(bytes, size); }
+
+        std::size_t prepare(cuda::stream_ref stream, cuda::device_memory_pool& pool) {
             if (bytes) storage = cuda::make_buffer<std::byte>(stream, pool.as_ref(), bytes, cuda::no_init);
             return bytes;
         }

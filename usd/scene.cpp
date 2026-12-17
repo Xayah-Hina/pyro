@@ -39,10 +39,10 @@ namespace pyro::usd {
         std::string token(const pxr::UsdPrim& prim, const std::string& key) { return read_value<pxr::TfToken>(prim, key).GetString(); }
 
         template <typename T>
-        T choice(const pxr::UsdPrim& prim, const std::string& key, std::initializer_list<std::pair<std::string_view, T>> options) {
+        T choice(const pxr::UsdPrim& prim, const std::string& key, std::initializer_list<std::pair<std::string_view, T>> options, const auto&... allowed) {
             const auto name = token(prim, key);
             for (const auto& [label, value] : options)
-                if (label == name) return value;
+                if (label == name && (allowed(value) && ...)) return value;
             throw std::runtime_error(prim.GetPath().GetString() + "." + key + " unsupported: " + name);
         }
 
@@ -96,7 +96,7 @@ namespace pyro::usd {
             return choice<Phase>(prim, key, {{"stage", Phase::Stage}, {"after", Phase::After}});
         }
 
-        CharacteristicConfig characteristic(const pxr::UsdPrim& prim, CarrierTime carrier) {
+        CharacteristicConfig characteristic(const pxr::UsdPrim& prim, CarrierTime carrier, Storage storage) {
             CharacteristicConfig t{};
             t.carrier         = carrier;
             const auto filter = [&](const char* key) { return choice<Filter>(prim, key, {{"nearest", Filter::Nearest}, {"trilinear", Filter::Trilinear}, {"catmull_rom", Filter::CatmullRom}, {"monotone_cubic", Filter::MonotoneCubic}}); };
@@ -106,33 +106,33 @@ namespace pyro::usd {
             t.velocity_filter = filter("pyro:velocity_filter");
             t.filter          = filter("pyro:filter");
             t.limiter         = choice<Limiter>(prim, "pyro:limiter", {{"none", Limiter::None}, {"clamp", Limiter::Clamp}, {"revert", Limiter::Revert}});
-            t.texture         = choice<bool>(prim, "pyro:sampling", {{"software", false}, {"texture", true}});
+            t.texture         = choice<bool>(prim, "pyro:sampling", {{"software", false}, {"texture", true}}, [&](bool texture) { return !texture || (storage == Storage::Array && t.filter == Filter::Trilinear); });
             return t;
         }
 
-        MomentumConfig momentum(const pxr::UsdPrim& prim) {
+        MomentumConfig momentum(const pxr::UsdPrim& prim, bool velocity) {
             MomentumConfig t{};
             t.reconstruction = choice<Reconstruction>(prim, "pyro:reconstruction", {{"upwind", Reconstruction::Upwind}, {"central", Reconstruction::Central}, {"muscl", Reconstruction::Muscl}, {"ppm", Reconstruction::Ppm}, {"weno5_js", Reconstruction::Weno5JS}, {"weno5_z", Reconstruction::Weno5Z}});
             if (t.reconstruction == Reconstruction::Muscl || t.reconstruction == Reconstruction::Ppm) t.slope = choice<Slope>(prim, "pyro:slope", {{"unlimited", Slope::Unlimited}, {"minmod", Slope::Minmod}, {"mc", Slope::Mc}, {"van_leer", Slope::VanLeer}, {"superbee", Slope::Superbee}});
-            t.form = choice<Convection>(prim, "pyro:form", {{"conservative", Convection::Conservative}, {"advective", Convection::Advective}, {"skew", Convection::Skew}});
+            t.form = choice<Convection>(prim, "pyro:form", {{"conservative", Convection::Conservative}, {"advective", Convection::Advective}, {"skew", Convection::Skew}}, [&](Convection form) { return !velocity || t.reconstruction == Reconstruction::Central || form == Convection::Conservative; });
 
             return t;
         }
 
-        std::optional<DiffusionConfig> diffusion(const pxr::UsdPrim& owner, const char* name, bool velocity) {
+        std::optional<DiffusionConfig> diffusion(const pxr::UsdPrim& owner, const char* name, bool velocity, bool allow_stage) {
             DiffusionConfig data{};
             const auto prim = owner.GetChild(pxr::TfToken(name));
             if (!read_value<bool>(prim, "pyro:enabled")) return std::nullopt;
-            data.method       = choice<DiffusionMethod>(prim, "pyro:method", {{"explicit", DiffusionMethod::Explicit}, {"backward_euler", DiffusionMethod::BackwardEuler}, {"crank_nicolson", DiffusionMethod::CrankNicolson}});
-            const bool staged = choice<bool>(prim, "pyro:placement", {{"stage", true}, {"split", false}});
-            if (!staged) data.splitting = choice<Splitting>(prim, "pyro:splitting", {{"lie", Splitting::Lie}, {"strang", Splitting::Strang}});
+            data.scheme.method = choice<DiffusionMethod>(prim, "pyro:method", {{"explicit", DiffusionMethod::Explicit}, {"backward_euler", DiffusionMethod::BackwardEuler}, {"crank_nicolson", DiffusionMethod::CrankNicolson}});
+            const bool staged  = choice<bool>(prim, "pyro:placement", {{"stage", true}, {"split", false}}, [&](bool stage) { return !stage || (allow_stage && data.scheme.method == DiffusionMethod::Explicit); });
+            if (!staged) data.scheme.splitting = choice<Splitting>(prim, "pyro:splitting", {{"lie", Splitting::Lie}, {"strang", Splitting::Strang}});
             data.coefficient = track<float>(prim, "pyro:coefficient");
-            if (data.method != DiffusionMethod::Explicit) {
-                auto& implicit      = data.implicit.emplace();
-                implicit.solver     = choice<KrylovMethod>(prim, "pyro:solver", {{"cg", KrylovMethod::CG}, {"diagonal_pcg", KrylovMethod::DiagonalPCG}, {"cached_diagonal_pcg", KrylovMethod::CachedDiagonalPCG}});
-                implicit.reduction  = precision(prim, "pyro:reduction");
-                implicit.iterations = read_value<int>(prim, "pyro:iterations");
-                implicit.restart    = read_value<int>(prim, "pyro:restart_interval");
+            if (data.scheme.method != DiffusionMethod::Explicit) {
+                auto& implicit     = data.scheme.implicit.emplace();
+                implicit.solver    = choice<LinearMethod>(prim, "pyro:solver", {{"cg", LinearMethod::CG}, {"diagonal_pcg", LinearMethod::DiagonalPCG}, {"cached_diagonal_pcg", LinearMethod::CachedDiagonalPCG}});
+                implicit.reduction = precision(prim, "pyro:reduction");
+                data.iterations    = read_value<int>(prim, "pyro:iterations");
+                data.restart       = read_value<int>(prim, "pyro:restart_interval");
             }
             if (!velocity)
                 for (unsigned i = 0; i < 6; ++i) {
@@ -147,9 +147,8 @@ namespace pyro::usd {
             return data;
         }
 
-        Geometry geometry(const pxr::UsdPrim& owner, const pxr::UsdPrim& domain) {
+        Geometry geometry(const pxr::UsdPrim& owner, const pxr::UsdPrim& domain, const pxr::SdfPath& path) {
             Geometry g{};
-            const auto path = target(owner, "pyro:geometry");
             const auto prim = owner.GetStage()->GetPrimAtPath(path);
             const auto type = prim.GetTypeName().GetString();
             if (type == "Scope") {
@@ -236,21 +235,18 @@ namespace pyro::usd {
         clock.decay_first   = choice<bool>(time, "pyro:update_order", {{"decay_then_sources", true}, {"sources_then_decay", false}});
         const auto velocity = domain.GetChild(pxr::TfToken("Velocity"));
         auto& v             = config.velocity;
-        v.evolution         = choice<VelocityEvolution>(velocity, "pyro:evolution", {{"projected", VelocityEvolution::Projected}, {"advected", VelocityEvolution::Advected}, {"prescribed", VelocityEvolution::Prescribed}});
         v.layout            = choice<VectorLayout>(velocity, "pyro:layout", {{"mac", VectorLayout::MAC}, {"cell", VectorLayout::Cell}});
-        const auto format   = [](const pxr::UsdPrim& prim, auto& spec) {
-            spec.precision = choice<Precision>(prim, "pyro:precision", {{"fp32", Precision::Single}, {"fp16", Precision::Half}});
-            spec.storage   = choice<Storage>(prim, "pyro:storage", {{"linear", Storage::Linear}, {"aligned32", Storage::Aligned32}, {"aligned128", Storage::Aligned128}, {"array", Storage::Array}});
+        const auto format   = []<typename Spec>(const pxr::UsdPrim& prim, Spec& spec) {
+            spec.precision = choice<Precision>(prim, "pyro:precision", {{"fp32", Precision::Single}, {"fp16", Precision::Half}}, [](Precision p) { return !std::same_as<Spec, VelocityConfig> || p == Precision::Single; });
+            spec.storage   = choice<Storage>(prim, "pyro:storage", {{"linear", Storage::Linear}, {"aligned32", Storage::Aligned32}, {"aligned128", Storage::Aligned128}, {"array", Storage::Array}}, [](Storage s) { return !std::same_as<Spec, VelocityConfig> || s != Storage::Array; });
         };
         format(velocity, v);
         if (v.layout == VectorLayout::Cell) {
             v.packed     = read_value<bool>(velocity, "pyro:packed");
             v.prediction = choice<Prediction>(velocity, "pyro:face_prediction", {{"reconstruct", Prediction::Reconstruct}, {"incremental", Prediction::Incremental}, {"independent", Prediction::Independent}});
         }
-        if (v.evolution != VelocityEvolution::Prescribed) {
-            if (choice<bool>(velocity, "pyro:transport", {{"characteristic", false}, {"flux", true}})) v.transport = momentum(velocity);
-            else v.transport = characteristic(velocity, CarrierTime::Old);
-        }
+        if (choice<bool>(velocity, "pyro:transport", {{"characteristic", false}, {"flux", true}}, [&](bool flux) { return flux || clock.integration == Integration::Euler || clock.integration == Integration::Midpoint; })) v.transport = momentum(velocity, true);
+        else v.transport = characteristic(velocity, CarrierTime::Old, v.storage);
         for (unsigned i = 0; i < 6; ++i) {
             auto& f        = grid.boundaries[i];
             const auto key = std::string("pyro:boundary:") + faces[i];
@@ -263,45 +259,39 @@ namespace pyro::usd {
             f.value    = track<float>(domain, key + ":value");
             f.velocity = track<std::array<float, 3>>(velocity, std::string("pyro:exterior:") + faces[i]);
         }
-        v.viscosity       = diffusion(velocity, "Viscosity", true);
-        const auto p      = domain.GetChild(pxr::TfToken("Pressure"));
-        const auto solver = token(p, "pyro:solver");
-        if (solver != "none") {
-            auto& pressure         = config.pressure.emplace();
-            const auto coefficient = token(p, "pyro:coefficient");
-            if (coefficient == "constant") pressure.coefficient = read_value<float>(p, "pyro:beta");
-            else if (coefficient == "faces") {
-                auto& beta = pressure.coefficient.emplace<FaceCoefficients>();
-                for (unsigned i = 0; i < 3; ++i) beta[i] = samples(p, std::string("pyro:beta:") + "xyz"[i]);
-            } else if (coefficient != "unit") throw std::runtime_error("Unsupported pressure coefficient: " + coefficient);
-            const auto expansion = token(p, "pyro:expansion");
-            if (expansion == "constant") pressure.expansion = {read_value<float>(p, "pyro:expansion_rate")};
-            else if (expansion == "field") pressure.expansion = samples(p, "pyro:expansion_values");
-            else if (expansion != "none") throw std::runtime_error("Unsupported expansion: " + expansion);
-            pressure.project_initial = read_value<bool>(p, "pyro:project_initial");
-            const auto guess         = [&](const char* key) { return choice<InitialGuess>(p, key, {{"zero", InitialGuess::Zero}, {"existing", InitialGuess::Existing}}); };
-            pressure.guess           = guess("pyro:initial_guess");
-            if (pressure.project_initial) pressure.first_guess = guess("pyro:first_guess");
-            if ((pressure.project_initial ? pressure.first_guess : pressure.guess) == InitialGuess::Existing) pressure.potential = samples(p, "pyro:potential");
-            pressure.reduction  = precision(p, "pyro:reduction");
-            pressure.iterations = read_value<int>(p, solver == "mg" ? "pyro:cycles" : "pyro:iterations");
-            if (choice<bool>(p, "pyro:control", {{"fixed", false}, {"tolerance", true}})) pressure.tolerance = ToleranceConfig{read_value<double>(p, "pyro:absolute_tolerance"), read_value<double>(p, "pyro:relative_tolerance"), read_value<int>(p, "pyro:check_interval")};
-            if (solver != "mg") {
-                auto& k   = pressure.algorithm.emplace<KrylovConfig>();
-                k.method  = choice<KrylovMethod>(p, "pyro:solver", {{"cg", KrylovMethod::CG}, {"diagonal_pcg", KrylovMethod::DiagonalPCG}, {"cached_diagonal_pcg", KrylovMethod::CachedDiagonalPCG}, {"mgpcg", KrylovMethod::MGPCG}});
-                k.restart = read_value<int>(p, "pyro:restart_interval");
-            }
-            if (solver == "mg" || solver == "mgpcg") {
-                auto& m         = solver == "mg" ? pressure.algorithm.emplace<MultigridConfig>() : std::get<KrylovConfig>(pressure.algorithm).multigrid.emplace();
-                const auto mg   = p.GetChild(pxr::TfToken("Multigrid"));
-                m.levels        = read_value<int>(mg, "pyro:levels");
-                m.interpolation = choice<IntergridMethod>(mg, "pyro:interpolation", {{"constant", IntergridMethod::PiecewiseConstant}, {"trilinear", IntergridMethod::Trilinear}});
-                m.smoother      = choice<RelaxationMethod>(mg, "pyro:smoother", {{"weighted_jacobi", RelaxationMethod::WeightedJacobi}, {"red_black_gs", RelaxationMethod::RedBlackGaussSeidel}, {"red_black_sor", RelaxationMethod::RedBlackSOR}});
-                m.reduction     = solver == "mgpcg" ? precision(mg, "pyro:reduction") : pressure.reduction;
-                m.sweeps        = read_value<int>(mg, "pyro:sweeps");
-                m.coarse_steps  = read_value<int>(mg, "pyro:coarse_steps");
-                if (m.smoother != RelaxationMethod::RedBlackGaussSeidel) m.omega = read_value<float>(mg, "pyro:omega");
-            }
+        v.viscosity            = diffusion(velocity, "Viscosity", true, true);
+        const auto p           = domain.GetChild(pxr::TfToken("Pressure"));
+        auto& pressure         = config.pressure;
+        const auto coefficient = token(p, "pyro:coefficient");
+        if (coefficient == "constant") pressure.coefficient = read_value<float>(p, "pyro:beta");
+        else if (coefficient == "faces") {
+            auto& beta = pressure.coefficient.emplace<FaceCoefficients>();
+            for (unsigned i = 0; i < 3; ++i) beta[i] = samples(p, std::string("pyro:beta:") + "xyz"[i]);
+        } else if (coefficient != "unit") throw std::runtime_error("Unsupported pressure coefficient: " + coefficient);
+        const auto expansion = token(p, "pyro:expansion");
+        if (expansion == "constant") pressure.expansion = read_value<float>(p, "pyro:expansion_rate");
+        else if (expansion == "field") pressure.expansion = samples(p, "pyro:expansion_values");
+        else if (expansion != "none") throw std::runtime_error("Unsupported expansion: " + expansion);
+        const auto guess = [&](const char* key) { return choice<InitialGuess>(p, key, {{"zero", InitialGuess::Zero}, {"existing", InitialGuess::Existing}}); };
+        pressure.guess   = guess("pyro:initial_guess");
+        if (read_value<bool>(p, "pyro:project_initial")) pressure.initial_projection = guess("pyro:first_guess");
+        if (pressure.initial_projection.value_or(pressure.guess) == InitialGuess::Existing) pressure.potential = samples(p, "pyro:potential");
+        auto& scheme        = pressure.scheme;
+        scheme.method       = choice<LinearMethod>(p, "pyro:solver", {{"cg", LinearMethod::CG}, {"diagonal_pcg", LinearMethod::DiagonalPCG}, {"cached_diagonal_pcg", LinearMethod::CachedDiagonalPCG}, {"mgpcg", LinearMethod::MGPCG}, {"mg", LinearMethod::Multigrid}});
+        scheme.reduction    = precision(p, "pyro:reduction");
+        pressure.iterations = read_value<int>(p, scheme.method == LinearMethod::Multigrid ? "pyro:cycles" : "pyro:iterations");
+        if (choice<bool>(p, "pyro:control", {{"fixed", false}, {"tolerance", true}})) pressure.tolerance = ToleranceConfig{read_value<double>(p, "pyro:absolute_tolerance"), read_value<double>(p, "pyro:relative_tolerance"), read_value<int>(p, "pyro:check_interval")};
+        if (scheme.method != LinearMethod::Multigrid) pressure.restart = read_value<int>(p, "pyro:restart_interval");
+        if (scheme.method == LinearMethod::Multigrid || scheme.method == LinearMethod::MGPCG) {
+            auto& m               = scheme.multigrid.emplace();
+            const auto mg         = p.GetChild(pxr::TfToken("Multigrid"));
+            m.levels              = read_value<int>(mg, "pyro:levels");
+            m.interpolation       = choice<IntergridMethod>(mg, "pyro:interpolation", {{"constant", IntergridMethod::PiecewiseConstant}, {"trilinear", IntergridMethod::Trilinear}});
+            m.smoother            = choice<RelaxationMethod>(mg, "pyro:smoother", {{"weighted_jacobi", RelaxationMethod::WeightedJacobi}, {"red_black_gs", RelaxationMethod::RedBlackGaussSeidel}, {"red_black_sor", RelaxationMethod::RedBlackSOR}});
+            m.reduction           = scheme.method == LinearMethod::MGPCG ? precision(mg, "pyro:reduction") : scheme.reduction;
+            pressure.sweeps       = read_value<int>(mg, "pyro:sweeps");
+            pressure.coarse_steps = read_value<int>(mg, "pyro:coarse_steps");
+            if (m.smoother != RelaxationMethod::RedBlackGaussSeidel) pressure.omega = read_value<float>(mg, "pyro:omega");
         }
         const auto fields = domain.GetChild(pxr::TfToken("Fields"));
         pxr::SdfPathVector paths;
@@ -311,6 +301,14 @@ namespace pyro::usd {
             const auto it   = std::ranges::find(paths, path);
             if (it == paths.end()) throw std::runtime_error("Unknown field reference: " + path.GetString());
             return unsigned(it - paths.begin());
+        };
+        std::map<pxr::SdfPath, unsigned> masks;
+        const auto geometry_index = [&](const pxr::UsdPrim& owner) {
+            const auto path = target(owner, "pyro:geometry");
+            if (const auto it = masks.find(path); it != masks.end()) return it->second;
+            const auto id = unsigned(config.geometry.size());
+            if (config.geometry.emplace_back(geometry(owner, domain, path)).shape == Shape::Mask) masks.emplace(path, id);
+            return id;
         };
         const auto initial = [&](const pxr::UsdPrim& prim, InitialConfig& init, int channels) {
             const auto method = token(prim, "pyro:initial");
@@ -323,15 +321,18 @@ namespace pyro::usd {
             if (method == "samples") init = samples(prim, "pyro:initial_values");
             else {
                 if (method != "geometry" && method != "constant") throw std::runtime_error("Unsupported initial condition: " + method);
-                std::vector<float> values;
-                if (channels == 1) values = {read_value<float>(prim, "pyro:initial_value")};
+                std::array<float, 4> values{};
+                if (channels == 1) values[0] = read_value<float>(prim, "pyro:initial_value");
                 else if (channels == 3) {
-                    const auto value = read_value<pxr::GfVec3f>(prim, "pyro:initial_value");
-                    values           = {value[0], value[1], value[2]};
-                } else values = samples(prim, "pyro:initial_values");
-                if (int(values.size()) != channels) throw std::runtime_error("Initial channel count mismatch");
-                if (method == "geometry") init = GeometricInitial{geometry(prim, domain), std::move(values)};
-                else init = std::move(values);
+                    const auto v = read_value<pxr::GfVec3f>(prim, "pyro:initial_value");
+                    values       = {v[0], v[1], v[2]};
+                } else {
+                    const auto data = samples(prim, "pyro:initial_values");
+                    if (int(data.size()) != channels) throw std::runtime_error("Initial channel count mismatch");
+                    std::copy(data.begin(), data.end(), values.begin());
+                }
+                if (method == "geometry") init = GeometricInitial{geometry_index(prim), values};
+                else init = values;
             }
         };
         initial(velocity, v.initial, 3);
@@ -344,22 +345,22 @@ namespace pyro::usd {
             initial(prim, field.initial, field.channels);
             const bool flux    = choice<bool>(prim, "pyro:transport", {{"characteristic", false}, {"flux", true}});
             const bool coupled = flux && read_value<bool>(prim, "pyro:coupled");
-            const auto carrier = coupled || v.evolution == VelocityEvolution::Prescribed ? CarrierTime::Old : choice<CarrierTime>(prim, "pyro:carrier", {{"old", CarrierTime::Old}, {"new", CarrierTime::New}, {"interpolated", CarrierTime::Interpolated}, {"midpoint", CarrierTime::Midpoint}});
+            const auto carrier = coupled ? CarrierTime::Old : choice<CarrierTime>(prim, "pyro:carrier", {{"old", CarrierTime::Old}, {"new", CarrierTime::New}, {"interpolated", CarrierTime::Interpolated}, {"midpoint", CarrierTime::Midpoint}}, [&](CarrierTime time) { return (!flux || time != CarrierTime::Interpolated) && (clock.integration == Integration::Midpoint || time != CarrierTime::Midpoint); });
             if (flux) {
                 auto& t   = field.transport.emplace<FluxConfig>();
                 t.coupled = coupled;
                 t.carrier = carrier;
                 if (!coupled) t.integration = integration(prim);
-                t.scheme = momentum(prim);
-                t.limit  = choice<FluxLimit>(prim, "pyro:limiter", {{"none", FluxLimit::None}, {"positive", FluxLimit::Positive}, {"bounded", FluxLimit::Bounded}});
-            } else field.transport = characteristic(prim, carrier);
+                t.scheme = momentum(prim, false);
+                t.limit  = choice<FluxLimit>(prim, "pyro:limiter", {{"none", FluxLimit::None}, {"positive", FluxLimit::Positive}, {"bounded", FluxLimit::Bounded}}, [&](FluxLimit limit) { return limit == FluxLimit::None || (t.scheme.form == Convection::Conservative && (coupled ? clock.integration : t.integration) != Integration::Midpoint); });
+            } else field.transport = characteristic(prim, carrier, field.storage);
             if (choice<bool>(prim, "pyro:dissipation", {{"none", false}, {"exponential", true}})) {
                 field.half_life   = track<float>(prim, "pyro:half_life");
                 field.decay_phase = phase(prim, "pyro:decay_phase", false);
             }
             for (unsigned i = 0; i < 6; ++i)
                 if (grid.boundaries[i].kind != FlowCondition::SlipWall) field.exterior[i] = track<std::array<float, 4>>(prim, std::string("pyro:exterior:") + faces[i]);
-            field.diffusion = diffusion(prim, "Diffusion", false);
+            field.diffusion = diffusion(prim, "Diffusion", false, coupled);
         }
         const auto lift = domain.GetChild(pxr::TfToken("Buoyancy"));
         if (read_value<bool>(lift, "pyro:enabled")) {
@@ -388,8 +389,7 @@ namespace pyro::usd {
         const auto emitters = world.GetChild(pxr::TfToken("Emitters"));
         if (read_value<bool>(emitters, "pyro:enabled"))
             for (const auto& emitter : emitters.GetChildren()) {
-                const auto index = unsigned(config.geometry.size());
-                config.geometry.emplace_back(geometry(emitter, domain));
+                const auto index = geometry_index(emitter);
                 for (const auto& op : emitter.GetChildren()) {
                     if (target(op, "pyro:field") == velocity.GetPath()) {
                         auto& drive    = config.drives.emplace_back();
@@ -415,16 +415,23 @@ namespace pyro::usd {
         const auto view            = world.GetChild(pxr::TfToken("View"));
         scene.view.title           = world.GetDisplayName();
         scene.view.field           = field_index(view, "pyro:field");
-        const auto camera          = pxr::UsdGeomCamera::Get(stage, target(view, "pyro:camera"));
+        if (config.fields[scene.view.field].channels > 1) scene.view.channel = unsigned(read_value<int>(view, "pyro:channel"));
+        const auto camera = pxr::UsdGeomCamera::Get(stage, target(view, "pyro:camera"));
         if (!camera) throw std::runtime_error("View requires a Camera");
         const auto& prim = camera.GetPrim();
         if (token(prim, "projection") != "perspective") throw std::runtime_error("Expected perspective camera");
         const auto transform      = transforms.GetLocalToWorldTransform(prim) * world_to_domain;
-        const auto look_at        = read_value<pxr::GfVec3d>(prim, "pyro:target");
-        const auto offset         = transform.ExtractTranslation() - look_at;
+        const auto back           = transform.GetRow3(2).GetNormalized();
+        const auto right          = transform.GetRow3(0).GetNormalized();
+        const auto up             = transform.GetRow3(1).GetNormalized();
+        const auto distance       = read_value<float>(prim, "focusDistance");
+        const auto target         = transform.ExtractTranslation() - back * distance;
+        const double horizontal   = std::hypot(back[0], back[2]);
+        const double azimuth      = horizontal > 1.e-10 ? std::atan2(back[0], back[2]) : std::atan2(-right[2], right[0]);
+        const double roll         = horizontal > 1.e-10 ? std::atan2(right[1], up[1]) : 0.;
         const double aperture     = read_value<float>(prim, "verticalAperture");
         const double focal_length = read_value<float>(prim, "focalLength");
-        scene.view.camera         = {vector3(look_at), float(std::atan2(offset[0], offset[2])), float(std::atan2(offset[1], std::hypot(offset[0], offset[2]))), float(offset.GetLength()), float(360. * std::atan(.5 * aperture / focal_length) / std::numbers::pi)};
+        scene.view.camera         = {vector3(target), float(azimuth), float(std::atan2(back[1], horizontal)), float(roll), distance, float(360. * std::atan(.5 * aperture / focal_length) / std::numbers::pi)};
         return scene;
     }
 }

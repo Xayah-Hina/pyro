@@ -41,7 +41,6 @@ namespace pyro {
 
     enum struct Shape { Sphere, Box, CylinderX, CylinderY, CylinderZ, Mask, Uniform };
     enum struct Phase { Stage, Final, After };
-    enum struct Prediction { Reconstruct, Incremental, Independent };
 
     struct DomainGeometry {
         std::array<int, 3> resolution;
@@ -101,35 +100,41 @@ namespace pyro {
         constexpr bool operator==(const FluxConfig&) const = default;
     };
 
-    struct ImplicitConfig {
-        KrylovMethod solver;
+    struct ImplicitScheme {
+        LinearMethod solver;
         Precision reduction;
-        int iterations, restart;
+        constexpr bool operator==(const ImplicitScheme&) const = default;
+    };
+
+    struct DiffusionScheme {
+        DiffusionMethod method{};
+        std::optional<Splitting> splitting;
+        std::optional<ImplicitScheme> implicit;
+        constexpr bool operator==(const DiffusionScheme&) const = default;
     };
 
     struct DiffusionConfig {
-        DiffusionMethod method;
-        std::optional<Splitting> splitting;
+        DiffusionScheme scheme;
         Track<float> coefficient;
-        std::optional<ImplicitConfig> implicit;
+        int iterations, restart;
         std::array<Condition, 6> condition;
         std::array<float, 6> a, b;
         std::array<Track<float>, 6> values;
     };
 
-    struct MultigridConfig {
+    struct MultigridScheme {
         int levels;
         IntergridMethod interpolation;
         RelaxationMethod smoother;
         Precision reduction;
-        int sweeps, coarse_steps;
-        float omega;
+        constexpr bool operator==(const MultigridScheme&) const = default;
     };
 
-    struct KrylovConfig {
-        KrylovMethod method;
-        int restart;
-        std::optional<MultigridConfig> multigrid;
+    struct PressureScheme {
+        LinearMethod method;
+        Precision reduction;
+        std::optional<MultigridScheme> multigrid;
+        constexpr bool operator==(const PressureScheme&) const = default;
     };
 
     struct ToleranceConfig {
@@ -141,13 +146,15 @@ namespace pyro {
 
     struct PressureConfig {
         std::variant<std::monostate, float, FaceCoefficients> coefficient;
-        bool project_initial;
-        InitialGuess first_guess, guess;
-        Precision reduction;
-        int iterations;
+        PressureScheme scheme;
+        std::optional<InitialGuess> initial_projection;
+        InitialGuess guess;
+        int iterations, restart;
         std::optional<ToleranceConfig> tolerance;
-        std::variant<KrylovConfig, MultigridConfig> algorithm;
-        std::vector<float> potential, expansion;
+        int sweeps, coarse_steps;
+        float omega;
+        std::vector<float> potential;
+        std::variant<std::monostate, float, std::vector<float>> expansion;
     };
 
     struct Geometry {
@@ -159,21 +166,20 @@ namespace pyro {
     };
 
     struct GeometricInitial {
-        Geometry geometry;
-        std::vector<float> value;
+        unsigned geometry;
+        std::array<float, 4> value;
     };
 
-    using InitialConfig = std::variant<std::monostate, std::vector<float>, GeometricInitial, unsigned>;
+    using InitialConfig = std::variant<std::array<float, 4>, std::vector<float>, GeometricInitial, unsigned>;
 
     struct VelocityConfig {
-        VelocityEvolution evolution;
         VectorLayout layout;
         Precision precision;
         Storage storage;
         bool packed;
         Prediction prediction;
         InitialConfig initial;
-        std::variant<std::monostate, CharacteristicConfig, MomentumConfig> transport;
+        std::variant<CharacteristicConfig, MomentumConfig> transport;
         std::optional<DiffusionConfig> viscosity;
     };
 
@@ -225,14 +231,14 @@ namespace pyro {
         Phase phase;
         Track<std::array<float, 3>> value;
         Track<float> rate;
-        std::vector<float> samples;
+        std::optional<std::vector<float>> samples;
     };
 
     struct SimulationConfig {
         DomainConfig domain;
         TimeConfig time;
         VelocityConfig velocity;
-        std::optional<PressureConfig> pressure;
+        PressureConfig pressure;
         std::vector<FieldConfig> fields;
         std::optional<BuoyancyConfig> buoyancy;
         std::optional<ConfinementConfig> confinement;

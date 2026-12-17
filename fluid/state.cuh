@@ -48,28 +48,10 @@ namespace pyro {
 
     template <typename Faces>
         requires (Faces::vector_layout == VectorLayout::MAC)
-    struct PrescribedState {
-        using Domain       = typename Faces::Domain;
-        using Velocity     = Faces;
-        using FaceVelocity = Faces;
-
-        static constexpr bool prescribed = true;
-
-        Faces carrier;
-        int current{};
-
-        PrescribedState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            : carrier(stream, pool) {}
-    };
-
-    template <typename Faces>
-        requires (Faces::vector_layout == VectorLayout::MAC)
     struct MacState {
         using Domain       = typename Faces::Domain;
         using Velocity     = Faces;
         using FaceVelocity = Faces;
-
-        static constexpr bool prescribed = false;
 
         Faces face[2];
         int current{};
@@ -84,8 +66,6 @@ namespace pyro {
         using Domain       = typename Cells::Domain;
         using Velocity     = Cells;
         using FaceVelocity = Faces;
-
-        static constexpr bool prescribed = false;
 
         Cells cell[2];
         Faces face[2];

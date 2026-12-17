@@ -4,10 +4,10 @@
 #include <cuda_runtime.h>
 
 namespace pyro {
-    struct Budget {
+    struct FluxBudget {
         double mass, low_x, high_x, low_y, high_y, low_z, high_z;
 
-        __host__ __device__ void operator+=(const Budget& b) {
+        __host__ __device__ void operator+=(const FluxBudget& b) {
             mass += b.mass;
             low_x += b.low_x;
             high_x += b.high_x;

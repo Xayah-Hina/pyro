@@ -22,7 +22,7 @@ namespace pyro {
             static constexpr auto h    = Domain::spacing;
             static constexpr int3 resolution{n.x / ratio, n.y / ratio, n.z / ratio};
             static constexpr float3 origin = Domain::origin;
-            static constexpr float3 spacing{h.x * ratio, h.y * ratio, h.z * ratio};
+            static constexpr float3 spacing{h.x * ratio, h.y* ratio, h.z* ratio};
         };
     }
 
@@ -54,19 +54,8 @@ namespace pyro {
             float omega      = method == RelaxationMethod::WeightedJacobi ? 2.f / 3.f : 1.f;
         };
 
-        struct FixedBudget {
+        struct Report : SolveReport<T> {
             int cycles;
-        };
-
-        struct Tolerance {
-            T absolute, relative;
-            int max_cycles, check_interval;
-        };
-
-        struct Report {
-            SolveStatus status;
-            int cycles;
-            T rhs_mean, rhs_rms, initial_rms, true_rms, maximum_absolute;
         };
 
         struct Workspace;
@@ -92,12 +81,12 @@ namespace pyro {
         }
 
         template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
-        void solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance budget, Report& host, cuda::stream_ref stream) const {
+        void solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance<T> budget, Report& host, cuda::stream_ref stream) const {
             solve<guess>(rhs, solution.write_view(), work, budget, work.report, &host, stream);
         }
 
         template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
-        [[nodiscard]] Report solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance budget, cuda::stream_ref stream) const {
+        [[nodiscard]] Report solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance<T> budget, cuda::stream_ref stream) const {
             Report host{};
             solve_until<guess>(rhs, solution, work, budget, host, stream);
             return host;
@@ -164,11 +153,7 @@ namespace pyro {
                     report.initial_rms = report.true_rms;
                 }
                 const T threshold = cuda::std::fmax(absolute, relative * report.rhs_rms);
-                if (!cuda::std::isfinite(report.true_rms) || !cuda::std::isfinite(report.rhs_rms)) report.status = SolveStatus::Breakdown;
-                else if (matrix.has_constant_nullspace && tolerance && cuda::std::abs(report.rhs_mean) > threshold) report.status = SolveStatus::IncompatibleRhs;
-                else if (report.true_rms <= threshold) report.status = SolveStatus::Converged;
-                else if (last) report.status = tolerance ? SolveStatus::IterationLimit : SolveStatus::BudgetReached;
-                else report.status = SolveStatus::Running;
+                report.assess(threshold, matrix.has_constant_nullspace, tolerance, last);
             }
         };
 
@@ -262,15 +247,15 @@ namespace pyro {
 
         template <InitialGuess guess, typename Rhs, typename Write, typename Budget>
         void solve(Rhs rhs, Write solution, Workspace work, Budget budget, Report* report, Report* host, cuda::stream_ref stream) const {
-            constexpr bool tolerance = std::same_as<Budget, Tolerance>;
+            constexpr bool tolerance = std::same_as<Budget, Tolerance<T>>;
             constexpr bool zero      = guess == InitialGuess::Zero;
             int limit;
             T absolute{}, relative{};
             if constexpr (tolerance) {
-                limit    = budget.max_cycles;
+                limit    = budget.max_iterations;
                 absolute = budget.absolute;
                 relative = budget.relative;
-            } else limit = budget.cycles;
+            } else limit = budget.iterations;
 
             const auto inspect = [&]<bool initial>(int cycles) {
                 Mean<0>::Reduce::template apply<false>(Inspect < initial, initial && zero, Rhs, Write > {op, rhs, solution, cycles, absolute, relative, tolerance, cycles == limit}, report, work.scratch, stream, nullptr);

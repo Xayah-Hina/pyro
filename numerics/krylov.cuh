@@ -16,41 +16,24 @@
 namespace pyro {
     enum struct MultigridProjection : unsigned char { Fused, Separate };
 
-    struct FixedBudget {
-        int iterations;
-        int restart_interval = 0;
-    };
-
     template <typename T>
-    struct Tolerance {
-        T absolute;
-        T relative;
-        int max_iterations;
-        int check_interval;
-        int restart_interval = 0;
-    };
-
-    template <typename T>
-    struct SolveReport {
-        SolveStatus status;
-        int iterations;
-        int restarts;
-        int preconditioner_applications;
-        T rhs_mean, rhs_rms, initial_rms, recursive_rms, true_rms, maximum_absolute;
+    struct KrylovReport : SolveReport<T> {
+        int iterations, restarts, preconditioner_applications;
+        T recursive_rms;
     };
 
     namespace detail {
         template <typename View, typename Domain, Location site, bool writable>
         concept KrylovVector = FieldView<View, writable> && OnGrid<View, Domain> && std::same_as<typename View::FieldType::Format, FP32> && (View::FieldType::location == site && View::FieldType::layout != Storage::Array);
 
-        template <typename System, typename Domain, KrylovMethod method, typename Field, typename Inverse, Location site>
+        template <typename System, typename Domain, LinearMethod method, typename Field, typename Inverse, Location site>
         concept KrylovSystem = std::same_as<typename System::Domain, Domain> && (System::site == site) && requires(Field& solution) {
             { solution.read_view() } -> KrylovVector<Domain, site, false>;
             { solution.write_view() } -> KrylovVector<Domain, site, true>;
-        } && ((method == KrylovMethod::MGPCG && std::is_null_pointer_v<Inverse> && requires(System mg) {
+        } && ((method == LinearMethod::MGPCG && std::is_null_pointer_v<Inverse> && requires(System mg) {
             mg.op;
             typename System::Workspace;
-        }) || (requires { System::has_mass_term; } && (((method == KrylovMethod::CG || method == KrylovMethod::DiagonalPCG) && std::is_null_pointer_v<Inverse>) || (method == KrylovMethod::CachedDiagonalPCG && KrylovVector<Inverse, Domain, site, false>) )));
+        }) || (requires { System::has_mass_term; } && (((method == LinearMethod::CG || method == LinearMethod::DiagonalPCG) && std::is_null_pointer_v<Inverse>) || (method == LinearMethod::CachedDiagonalPCG && KrylovVector<Inverse, Domain, site, false>) )));
 
         template <unsigned count, bool projected, bool reset, bool eager, typename State>
         __global__ void krylov_direction(float* direction, const float* z, const State* state) {
@@ -71,7 +54,7 @@ namespace pyro {
     template <typename Domain, typename T, int threads, unsigned block_limit, Location site>
         requires (std::same_as<T, float> || std::same_as<T, double>)
     struct Krylov {
-        using Report = SolveReport<T>;
+        using Report = KrylovReport<T>;
 
         struct Workspace;
 
@@ -89,26 +72,26 @@ namespace pyro {
                   multigrid(storage + offset) {}
         };
 
-        template <KrylovMethod method, typename System>
-        using WorkspaceFor = std::conditional_t<method == KrylovMethod::MGPCG, MultigridWorkspace<System>, Workspace>;
+        template <LinearMethod method, typename System>
+        using WorkspaceFor = std::conditional_t<method == LinearMethod::MGPCG, MultigridWorkspace<System>, Workspace>;
 
-        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
+        template <LinearMethod method, InitialGuess guess, MultigridProjection... projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
             requires detail::KrylovSystem<System, Domain, method, Field, Inverse, site>
         static void solve_fixed(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> work, FixedBudget budget, Report* report, cuda::stream_ref stream, Inverse inverse) {
-            solve<method, guess, projection>(system, rhs, solution, work, budget, report, nullptr, stream, inverse);
+            solve<method, guess, projection...>(system, rhs, solution, work, budget, report, nullptr, stream, inverse);
         }
 
-        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
+        template <LinearMethod method, InitialGuess guess, MultigridProjection... projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
             requires detail::KrylovSystem<System, Domain, method, Field, Inverse, site>
         static void solve_until(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> work, Tolerance<T> budget, Report& host, cuda::stream_ref stream, Inverse inverse) {
-            solve<method, guess, projection>(system, rhs, solution, work, budget, nullptr, &host, stream, inverse);
+            solve<method, guess, projection...>(system, rhs, solution, work, budget, nullptr, &host, stream, inverse);
         }
 
-        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
+        template <LinearMethod method, InitialGuess guess, MultigridProjection... projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
             requires detail::KrylovSystem<System, Domain, method, Field, Inverse, site>
         [[nodiscard]] static Report solve_until(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> work, Tolerance<T> budget, cuda::stream_ref stream, Inverse inverse) {
             auto host = cuda::make_pinned_buffer<Report>(stream, 1, cuda::no_init);
-            solve_until<method, guess, projection>(system, rhs, solution, work, budget, *host.data(), stream, inverse);
+            solve_until<method, guess, projection...>(system, rhs, solution, work, budget, *host.data(), stream, inverse);
             return *host.data();
         }
 
@@ -146,12 +129,8 @@ namespace pyro {
             __device__ void assess(bool projected, bool last) {
                 report.recursive_rms = cuda::std::sqrt(squared / T(count));
                 if (report.status == SolveStatus::Breakdown) return;
-                if (!cuda::std::isfinite(report.true_rms) || !cuda::std::isfinite(report.rhs_rms)) report.status = SolveStatus::Breakdown;
-                else if (projected && use_tolerance && cuda::std::abs(report.rhs_mean) > threshold) report.status = SolveStatus::IncompatibleRhs;
-                else if (report.true_rms <= threshold) report.status = SolveStatus::Converged;
-                else if ((multigrid ? squared : rho) == T(0)) report.status = projected && !use_tolerance && report.rhs_mean != T(0) ? SolveStatus::IncompatibleRhs : SolveStatus::Breakdown;
-                else if (last) report.status = use_tolerance ? SolveStatus::IterationLimit : SolveStatus::BudgetReached;
-                else report.status = SolveStatus::Running;
+                report.assess(threshold, projected, use_tolerance, last);
+                if (!solve_failed(report.status) && report.status != SolveStatus::Converged && (multigrid ? squared : rho) == T(0)) report.status = projected && !use_tolerance && report.rhs_mean != T(0) ? SolveStatus::IncompatibleRhs : SolveStatus::Breakdown;
                 if constexpr (multigrid) needs_preconditioner = report.status == SolveStatus::Running;
             }
         };
@@ -198,10 +177,10 @@ namespace pyro {
             }
         };
 
-        template <KrylovMethod method, typename Op, typename Inverse>
+        template <LinearMethod method, typename Op, typename Inverse>
         struct Preconditioner {
-            static constexpr bool identity  = method == KrylovMethod::CG;
-            static constexpr bool multigrid = method == KrylovMethod::MGPCG;
+            static constexpr bool identity  = method == LinearMethod::CG;
+            static constexpr bool multigrid = method == LinearMethod::MGPCG;
             Op op;
             Inverse inverse;
 
@@ -209,7 +188,7 @@ namespace pyro {
                 requires (!multigrid)
             {
                 if constexpr (identity) return r;
-                else if constexpr (method == KrylovMethod::DiagonalPCG) return r / op.diagonal(index);
+                else if constexpr (method == LinearMethod::DiagonalPCG) return r / op.diagonal(index);
                 else return r * inverse.load(index);
             }
         };
@@ -427,10 +406,11 @@ namespace pyro {
             if constexpr (site == Location::Cell) CellMean<Domain, T, threads, block_limit>::remove(dst, &work.state->solution_mean, work.scratch, stream, nullptr);
         }
 
-        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, typename Rhs, typename Field, typename Budget, typename Inverse>
+        template <LinearMethod method, InitialGuess guess, MultigridProjection... projection, typename System, typename Rhs, typename Field, typename Budget, typename Inverse>
         static void solve(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> storage, Budget budget, Report* output, Report* host, cuda::stream_ref stream, Inverse inverse) {
-            constexpr bool multigrid = method == KrylovMethod::MGPCG;
-            const auto& op           = [&]() -> const auto& {
+            constexpr bool multigrid = method == LinearMethod::MGPCG;
+            static_assert(sizeof...(projection) == (multigrid ? 1 : 0));
+            const auto& op = [&]() -> const auto& {
                 if constexpr (multigrid) return system.op;
                 else return system;
             }();
@@ -494,7 +474,7 @@ namespace pyro {
                     const bool restart = i != 0 && budget.restart_interval && i % budget.restart_interval == 0;
                     if (restart) initialize.template operator()<true>();
                     if constexpr (multigrid) {
-                        constexpr bool fused = projected && projection == MultigridProjection::Fused;
+                        constexpr bool fused = projected && ((projection == MultigridProjection::Fused) && ...);
                         const typename Vector::ReadView residual{{work.residual}};
                         const typename Vector::WriteView correction{{work.product}};
                         const bool* enabled = &work.state->needs_preconditioner;

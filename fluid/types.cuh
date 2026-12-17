@@ -12,8 +12,8 @@ namespace pyro {
     enum struct FluxLimit : unsigned char { None, Positive, Bounded };
     enum struct Convection : unsigned char { Conservative, Advective, Skew };
     enum struct CarrierTime : unsigned char { Old, New, Interpolated, Midpoint };
+    enum struct Prediction { Reconstruct, Incremental, Independent };
     enum struct StepControl : unsigned char { Fixed, Tolerance };
-    enum struct VelocityEvolution : unsigned char { Prescribed, Advected, Projected };
     enum struct Falloff : unsigned char { Hard, Linear, Smoothstep };
     enum struct SourceMode : unsigned char { Add, Replace, Maximum, Minimum, Relax, Multiply };
     enum struct AdvectionMethod : unsigned char { SemiLagrangian, MacCormack, BFECC };

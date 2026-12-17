@@ -2,6 +2,7 @@
 #define PYRO_FLUID_DIAGNOSTICS_CUH
 #include "../core/reduction.cuh"
 #include "../grid/control_volume.cuh"
+#include "integration.cuh"
 #include "projection.cuh"
 #include <algorithm>
 #include <concepts>
@@ -17,6 +18,26 @@
 #include <utility>
 
 namespace pyro {
+    struct MassBalance {
+        double initial{}, final{}, source{}, decay{}, diffusion{};
+        FluxBudget transport{};
+
+        void accumulate(const FluxBudget* stages, Integration method, double dt) {
+            for (int i = 0; i < Stage::count(method); ++i) {
+                const auto& r      = stages[i];
+                const double scale = dt * Stage::at(method, i).weight;
+                transport += FluxBudget{0., scale * r.low_x, scale * r.high_x, scale * r.low_y, scale * r.high_y, scale * r.low_z, scale * r.high_z};
+            }
+        }
+
+        void accumulate_diffusion(const FluxBudget* stages, Splitting splitting, double dt) {
+            if (splitting == Splitting::Lie) diffusion -= dt * stages[0].outflow();
+            else diffusion -= .5 * dt * (stages[0].outflow() + stages[1].outflow());
+        }
+
+        double error() const { return final - initial + transport.outflow() - source - decay - diffusion; }
+    };
+
     template <typename T>
     struct FieldStatistics {
         T minimum, maximum, sum, mean, mean_absolute, rms, maximum_absolute, integral;
@@ -178,7 +199,7 @@ namespace pyro {
         }
 
         template <typename Step>
-            requires Step::projected && std::same_as<typename Step::Domain, Domain>
+            requires std::same_as<typename Step::Domain, Domain>
         void projection(const Step& step, typename Step::Read rhs, ProjectionStatistics<T>* output) {
             const auto faces = step.state.face[step.state.current].read_view();
             if (step.pressure.expansion) projection(*step.pressure.op, faces, rhs, step.pressure.phi.read_view(), output, *step.pressure.expansion);
@@ -186,7 +207,7 @@ namespace pyro {
         }
 
         template <typename Step>
-            requires Step::projected && std::same_as<typename Step::Domain, Domain> && (!Step::mac)
+            requires std::same_as<typename Step::Domain, Domain> && (!Step::mac)
         void cell_consistency(const Step& step, CellConsistency<T>* output) {
             const int n      = step.state.current;
             const auto cells = step.state.cell[n].read_view();

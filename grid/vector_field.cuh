@@ -80,11 +80,7 @@ namespace pyro {
         Y y;
         Z z;
 
-        VectorField()
-            requires (kind == Storage::Array)
-        = default;
         VectorField(cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            requires (kind != Storage::Array)
             : x(stream, pool),
               y(stream, pool),
               z(stream, pool) {}
@@ -139,11 +135,7 @@ namespace pyro {
 
         Packed packed;
 
-        VectorField()
-            requires (kind == Storage::Array)
-        = default;
         VectorField(cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            requires (kind != Storage::Array)
             : packed(stream, pool) {}
 
         ReadView read_view() const noexcept { return {packed.read_view()}; }

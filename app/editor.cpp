@@ -41,7 +41,7 @@ namespace pyro::app {
             auto surface = device.instance.createWin32SurfaceKHR({.hinstance = GetModuleHandleW(nullptr), .hwnd = window});
             if (!device.physical.getSurfaceSupportKHR(device.family, *surface)) throw std::runtime_error("Queue cannot present");
 
-            Volume volume(device, simulation, settings.field, true);
+            Volume volume(device, simulation, settings.field, settings.channel, true);
             Renderer renderer(device, volume, simulation.domain, initial_size);
             Hud hud(device, simulation, settings.title);
             hud.bind(*renderer.color->view);
@@ -88,7 +88,7 @@ namespace pyro::app {
                         resized = false;
                     }
 
-                    const bool publish = (!paused || !volume.ready) && volume.submitted == volume.ready;
+                    const bool publish = (!paused || !volume.ready) && !volume.pending;
                     if (publish) {
                         simulation.advance(paused ? 0u : 1u);
                         volume.publish();
@@ -129,21 +129,17 @@ namespace pyro::app {
                         Image::barrier(*command, images[index], target, vk::ImageLayout::ePresentSrcKHR, blit, write, {}, {}, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);
                         command.end();
 
-                        const vk::SemaphoreSubmitInfo waits[]{{.semaphore = *volume.timeline, .value = volume.ready, .stageMask = vk::PipelineStageFlagBits2::eAllCommands}, {.semaphore = *acquired, .stageMask = blit}};
-                        const vk::CommandBufferSubmitInfo submit{.commandBuffer = *command};
-                        const vk::SemaphoreSubmitInfo signal{.semaphore = *finished[index], .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
                         if (publish) simulation.check();
                         device.logical.resetFences(*fence);
-                        device.queue.submit2(vk::SubmitInfo2{.waitSemaphoreInfoCount = std::size(waits), .pWaitSemaphoreInfos = waits, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal}, *fence);
-                        const bool updated = volume.submitted != volume.ready;
-                        volume.submitted   = volume.ready;
+                        const bool updated = volume.pending;
+                        volume.submit(*command, *fence, *acquired, *finished[index]);
                         if (updated) simulation.collect();
                         const auto presented = device.queue.presentKHR({.waitSemaphoreCount = 1, .pWaitSemaphores = &*finished[index], .swapchainCount = 1, .pSwapchains = &*chain, .pImageIndices = &index});
                         if (presented == vk::Result::eSuboptimalKHR) resized = true;
                         if (!paused) hud.presented(simulation.metrics, volume.cuda.elapsed());
                         redraw = false;
                     } catch (const vk::OutOfDateKHRError&) {
-                        if (publish && volume.submitted != volume.ready) simulation.check();
+                        if (publish && volume.pending) simulation.check();
                         resized = true;
                     }
                 }

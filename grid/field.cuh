@@ -106,12 +106,11 @@ namespace pyro {
 
         Memory storage;
 
-        Field()
-            requires (kind == Storage::Array)
-            : storage(storage_box.extent) {}
         Field(cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            requires (kind != Storage::Array)
-            : storage(stream, pool) {}
+            : storage([&] {
+                  if constexpr (kind == Storage::Array) return Memory(storage_box.extent);
+                  else return Memory(stream, pool);
+              }()) {}
 
         ReadView read_view() const noexcept { return {storage.read_view()}; }
         WriteView write_view() noexcept { return {storage.write_view()}; }

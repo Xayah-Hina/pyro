@@ -13,8 +13,9 @@
 namespace pyro {
     struct StepLimits {
         float max_dt, displacement, outflow;
-        float diffusion_rate{};
-        bool unsplit{};
+        float stage_rate{}, split_rate{};
+
+        static float fixed(float dt, double remaining) { return static_cast<float>(std::min(double(dt), remaining)); }
     };
 
     template <typename Faces, bool dual>
@@ -25,8 +26,6 @@ namespace pyro {
             : stream(stream),
               data(stream, pool.as_ref(), sizeof(Rates) + scratch_bytes, cuda::no_init),
               host(cuda::make_pinned_buffer<Rates>(stream, 1, cuda::no_init)) {}
-
-        static float fixed(float dt, double remaining) { return static_cast<float>(std::min(double(dt), remaining)); }
 
         float adaptive(typename Faces::ReadView faces, StepLimits limits, double remaining) {
             auto* rates        = reinterpret_cast<Rates*>(data.data());
@@ -42,9 +41,9 @@ namespace pyro {
             stream.sync();
             const auto r          = *host.data();
             const float flux_rate = std::max(r.cell, r.momentum) / limits.outflow;
-            const float rate      = limits.unsplit ? flux_rate + limits.diffusion_rate : std::max(flux_rate, limits.diffusion_rate);
+            const float rate      = std::max(flux_rate + limits.stage_rate, limits.split_rate);
             const float inverse   = std::max({1.f / limits.max_dt, rate, r.displacement / limits.displacement});
-            return fixed(1.f / inverse, remaining);
+            return StepLimits::fixed(1.f / inverse, remaining);
         }
 
         struct Rates {

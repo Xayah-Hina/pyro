@@ -21,26 +21,6 @@ namespace pyro {
         unsigned walls{};
     };
 
-    struct MassBalance {
-        double initial{}, final{}, source{}, decay{}, diffusion{};
-        Budget transport{};
-
-        void accumulate(const Budget* stages, Integration method, double dt) {
-            for (int i = 0; i < Stage::count(method); ++i) {
-                const auto& r      = stages[i];
-                const double scale = dt * Stage::at(method, i).weight;
-                transport += Budget{0., scale * r.low_x, scale * r.high_x, scale * r.low_y, scale * r.high_y, scale * r.low_z, scale * r.high_z};
-            }
-        }
-
-        void accumulate_diffusion(const Budget* stages, Splitting splitting, double dt) {
-            if (splitting == Splitting::Lie) diffusion -= dt * stages[0].outflow();
-            else diffusion -= .5 * dt * (stages[0].outflow() + stages[1].outflow());
-        }
-
-        double error() const { return final - initial + transport.outflow() - source - decay - diffusion; }
-    };
-
     template <typename Lattice, Axis axis>
     struct Interface {
         using Geometry              = FieldAxis<Lattice, axis>;
@@ -97,7 +77,7 @@ namespace pyro {
 
             std::byte* data;
 
-            static constexpr std::size_t required_bytes(bool balance) { return byte_count + (balance ? Reduction::template byte_count<Budget> : 0); }
+            static constexpr std::size_t required_bytes(bool balance) { return byte_count + (balance ? Reduction::template byte_count<FluxBudget> : 0); }
 
             template <Axis axis>
             __device__ float& flux(int3 p) const {
@@ -181,9 +161,9 @@ namespace pyro {
                 return derivative.template operator()<Axis::X>() + derivative.template operator()<Axis::Y>() + derivative.template operator()<Axis::Z>();
             }
 
-            using Partial = Budget;
+            using Partial = FluxBudget;
 
-            __device__ void accumulate(Budget& sum, unsigned i) const {
+            __device__ void accumulate(FluxBudget& sum, unsigned i) const {
                 const int3 p        = Volume::index(i);
                 const double volume = double(Volume::weight(p)) * Lattice::Domain::cell_volume;
                 sum.mass += volume * field.load(p);
@@ -197,7 +177,7 @@ namespace pyro {
                 side.template operator()<Axis::Z>(sum.low_z, sum.high_z);
             }
 
-            __device__ void finish(Budget sum, Budget& output) const { output = sum; }
+            __device__ void finish(FluxBudget sum, FluxBudget& output) const { output = sum; }
         };
 
         struct Store {
@@ -263,7 +243,7 @@ namespace pyro {
         };
 
         template <typename Old, typename Read, typename Write, typename Faces>
-        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, Budget* budget, float decay) {
+        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, FluxBudget* budget, float decay) {
             static_assert(Read::Lattice::location == Write::Lattice::location && Read::Lattice::location == Old::Lattice::location);
             static_assert(std::same_as<typename Read::Lattice::Domain, typename Faces::FieldType::Domain>);
             const Transport<Read, Faces> op{src, faces, bc, {scratch}};
@@ -279,7 +259,7 @@ namespace pyro {
         }
 
         template <Integration method, typename Read, typename Write, typename Faces>
-        static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary, Budget* budget) {
+        static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary, FluxBudget* budget) {
             static_assert(limit == FluxLimit::None || method != Integration::Midpoint);
             constexpr int count = Stage::count(method);
             const auto bc       = [&](int index) {

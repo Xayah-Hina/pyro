@@ -13,7 +13,7 @@ namespace pyro::app {
     struct Headless {
         static void run(Simulation& simulation, const usd::ViewConfig& settings, const wchar_t* path) {
             Device device(simulation.uuid, false);
-            Volume volume(device, simulation, settings.field, false);
+            Volume volume(device, simulation, settings.field, settings.channel, false);
             constexpr vk::Extent2D extent{1280, 720};
             Renderer renderer(device, volume, simulation.domain, extent);
             simulation.advance(simulation.stop);
@@ -37,12 +37,9 @@ namespace pyro::app {
                 command.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
             }
             command.end();
-            const vk::SemaphoreSubmitInfo wait{.semaphore = *volume.timeline, .value = volume.ready, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
-            const vk::CommandBufferSubmitInfo submit{.commandBuffer = *command};
             auto fence = device.logical.createFence({});
             simulation.check();
-            device.queue.submit2(vk::SubmitInfo2{.waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit}, *fence);
-            volume.submitted = volume.ready;
+            volume.submit(*command, *fence, {}, {});
             if (device.logical.waitForFences(*fence, true, ~std::uint64_t{}) != vk::Result::eSuccess) throw std::runtime_error("Render fence failed");
             if (path) save(path, memory, extent, bytes);
         }

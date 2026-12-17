@@ -8,13 +8,13 @@ import std;
 export namespace pyro::usd {
     struct Camera {
         std::array<float, 3> target;
-        float azimuth, elevation, distance, vertical_fov;
+        float azimuth, elevation, roll, distance, vertical_fov;
     };
 
     struct ViewConfig {
         Camera camera;
         std::string title;
-        unsigned field;
+        unsigned field, channel;
     };
 
     struct Scene {

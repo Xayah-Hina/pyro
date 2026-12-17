@@ -1,5 +1,7 @@
 #include "../numerics/transfer.cuh"
 #include "cuda_volume.cuh"
+#include <cuda/std/array>
+#include <cuda/std/bit>
 #include <stdexcept>
 
 namespace pyro {
@@ -8,33 +10,28 @@ namespace pyro {
             if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         }
 
-        template <Location site>
-        __global__ void convert_volume(FieldView field, cudaSurfaceObject_t output, int3 extent) {
+        template <Location site, typename Format, bool array>
+        __global__ void convert_volume(FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
             const int3 p = Block3D<32, 4, 2>::index();
             if (p.x >= extent.x || p.y >= extent.y || p.z >= extent.z) return;
             const float value = Transfer<2>::stencil<site, Location::Cell>(p, [&](int3 q) {
                 const int3 local{field.lower.x + q.x, field.lower.y + q.y, field.lower.z + q.z};
-                if (field.storage == Storage::Array) {
-                    if (field.precision == Precision::Single) {
-                        if (field.channels == 1) return SurfaceView<FP32, false>{field.surface}.load(local);
-                        if (field.channels == 2) return SurfaceView<FP32x2, false>{field.surface}.load(local).x;
-                        return SurfaceView<FP32x4, false>{field.surface}.load(local).x;
-                    }
-                    if (field.channels == 1) return SurfaceView<FP16, false>{field.surface}.load(local);
-                    if (field.channels == 2) return SurfaceView<FP16x2, false>{field.surface}.load(local).x;
-                    return SurfaceView<FP16x4, false>{field.surface}.load(local).x;
+                if constexpr (array) {
+                    const auto v = SurfaceView<Format, false>{field.surface}.load(local);
+                    if constexpr (std::same_as<typename Format::Value, float>) return v;
+                    else return cuda::std::bit_cast<cuda::std::array<float, sizeof(v) / sizeof(float)>>(v)[channel];
+                } else {
+                    const int index   = local.x + field.row_stride * local.y + field.slice_stride * local.z;
+                    const auto offset = static_cast<std::size_t>(index) * field.channels + channel;
+                    return Format::decode(static_cast<const typename Format::Element*>(field.data)[offset]);
                 }
-                const int index   = local.x + field.row_stride * local.y + field.slice_stride * local.z;
-                const auto offset = static_cast<std::size_t>(index) * field.channels;
-                if (field.precision == Precision::Single) return static_cast<const float*>(field.data)[offset];
-                return FP16::decode(static_cast<const unsigned short*>(field.data)[offset]);
             });
             SurfaceView<FP16, true>{output}.store(p, value);
         }
 
-        template <Location site>
-        void launch(cudaStream_t stream, FieldView field, cudaSurfaceObject_t output, int3 extent) {
-            convert_volume<site><<<Block3D<32, 4, 2>::blocks(extent), Block3D<32, 4, 2>::threads, 0, stream>>>(field, output, extent);
+        template <Location site, typename Format, bool array>
+        void launch(cudaStream_t stream, FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
+            convert_volume<site, Format, array><<<Block3D<32, 4, 2>::blocks(extent), Block3D<32, 4, 2>::threads, 0, stream>>>(field, output, extent, channel);
         }
     }
 
@@ -47,10 +44,21 @@ namespace pyro {
         if (memory) cudaDestroyExternalMemory(memory);
     }
 
-    void CudaVolume::bind(void* memory_handle, void* semaphore_handle, std::uint64_t bytes, std::array<int, 3> resolution, Location site, bool profile) {
-        static constexpr auto kernels = []<std::size_t... i>(std::index_sequence<i...>) { return std::array{&launch<static_cast<Location>(i)>...}; }(std::make_index_sequence<8>{});
-        convert                       = kernels[static_cast<unsigned>(site)];
-        extent                        = {resolution[0], resolution[1], resolution[2]};
+    void CudaVolume::bind(void* memory_handle, void* semaphore_handle, std::uint64_t bytes, std::array<int, 3> resolution, FieldView source, unsigned channel, bool profile) {
+        this->channel     = channel;
+        const auto select = [&]<typename Format, bool array>() {
+            static constexpr auto kernels = []<std::size_t... i>(std::index_sequence<i...>) { return std::array{&launch<static_cast<Location>(i), Format, array>...}; }(std::make_index_sequence<8>{});
+            convert                       = kernels[static_cast<unsigned>(source.site)];
+        };
+        const auto bind_format = [&]<typename Scalar, typename Pair, typename Quad>() {
+            if (source.storage != Storage::Array) select.template operator()<Scalar, false>();
+            else if (source.channels == 1) select.template operator()<Scalar, true>();
+            else if (source.channels == 2) select.template operator()<Pair, true>();
+            else select.template operator()<Quad, true>();
+        };
+        if (source.precision == Precision::Single) bind_format.template operator()<FP32, FP32x2, FP32x4>();
+        else bind_format.template operator()<FP16, FP16x2, FP16x4>();
+        extent = {resolution[0], resolution[1], resolution[2]};
         if (profile) {
             check(cudaEventCreate(&begin));
             check(cudaEventCreate(&end));
@@ -83,7 +91,7 @@ namespace pyro {
         wait.params.fence.value = released;
         check(cudaWaitExternalSemaphoresAsync(&semaphore, &wait, 1, stream));
         if (begin) check(cudaEventRecord(begin, stream));
-        convert(stream, field, surface, extent);
+        convert(stream, field, surface, extent, channel);
         check(cudaGetLastError());
         if (end) check(cudaEventRecord(end, stream));
         cudaExternalSemaphoreSignalParams signal{};

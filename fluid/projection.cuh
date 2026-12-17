@@ -163,33 +163,33 @@ namespace pyro {
         constexpr explicit Projection(const FlowConditions& conditions)
             : boundary(conditions) {}
 
-        template <KrylovMethod method, InitialGuess guess, typename Solver, MultigridProjection projection, typename System, typename Budget, typename Output, typename Inverse>
-            requires std::same_as<typename System::Domain, Domain> && (std::same_as<Output, typename Solver::Report*> || (!std::same_as<Budget, FixedBudget> && std::is_null_pointer_v<Output>) ) && (method == KrylovMethod::CachedDiagonalPCG ? detail::PoissonCell<Inverse, Domain, false> : std::is_null_pointer_v<Inverse>)
+        template <LinearMethod method, InitialGuess guess, typename Solver, MultigridProjection... projection, typename System, typename Budget, typename Output, typename Inverse>
+            requires std::same_as<typename System::Domain, Domain> && (std::same_as<Output, typename Solver::Report*> || (!std::same_as<Budget, FixedBudget> && std::is_null_pointer_v<Output>) ) && (method == LinearMethod::CachedDiagonalPCG ? detail::PoissonCell<Inverse, Domain, false> : std::is_null_pointer_v<Inverse>)
         static auto bind_krylov(const System& system, typename Solver::template WorkspaceFor<method, System> work, Budget budget, cuda::stream_ref stream, Output output, Inverse inverse) {
             const auto& op = [&]() -> const auto& {
-                if constexpr (method == KrylovMethod::MGPCG) return system.op;
+                if constexpr (method == LinearMethod::MGPCG) return system.op;
                 else return system;
             }();
             return PressureSolve{op, stream, [=, &system](const auto& matrix, auto rhs, auto& phi, cuda::stream_ref queue) {
                                      const auto& problem = [&]() -> const auto& {
-                                         if constexpr (method == KrylovMethod::MGPCG) return system;
+                                         if constexpr (method == LinearMethod::MGPCG) return system;
                                          else return matrix;
                                      }();
                                      if constexpr (std::same_as<Budget, FixedBudget>) {
-                                         Solver::template solve_fixed<method, guess, projection>(problem, rhs, phi, work, budget, output, queue, inverse);
+                                         Solver::template solve_fixed<method, guess, projection...>(problem, rhs, phi, work, budget, output, queue, inverse);
                                          return output;
                                      } else if constexpr (std::is_pointer_v<Output>) {
-                                         Solver::template solve_until<method, guess, projection>(problem, rhs, phi, work, budget, *output, queue, inverse);
+                                         Solver::template solve_until<method, guess, projection...>(problem, rhs, phi, work, budget, *output, queue, inverse);
                                          return *output;
-                                     } else return Solver::template solve_until<method, guess, projection>(problem, rhs, phi, work, budget, queue, inverse);
+                                     } else return Solver::template solve_until<method, guess, projection...>(problem, rhs, phi, work, budget, queue, inverse);
                                  }};
         }
 
         template <InitialGuess guess, typename MG, typename Budget, typename Output>
-            requires std::same_as<typename MG::Domain, Domain> && ((std::same_as<Budget, typename MG::FixedBudget> && std::same_as<Output, typename MG::Report*>) || (std::same_as<Budget, typename MG::Tolerance> && (std::is_null_pointer_v<Output> || std::same_as<Output, typename MG::Report*>) ))
+            requires std::same_as<typename MG::Domain, Domain> && ((std::same_as<Budget, FixedBudget> && std::same_as<Output, typename MG::Report*>) || (!std::same_as<Budget, FixedBudget> && (std::is_null_pointer_v<Output> || std::same_as<Output, typename MG::Report*>) ))
         static auto bind_multigrid(const MG& mg, typename MG::Workspace work, Budget budget, cuda::stream_ref stream, Output output) {
             return PressureSolve{mg.op, stream, [=, &mg](const auto&, auto rhs, auto& phi, cuda::stream_ref queue) {
-                                     if constexpr (std::same_as<Budget, typename MG::FixedBudget>) {
+                                     if constexpr (std::same_as<Budget, FixedBudget>) {
                                          mg.template solve_fixed<guess>(rhs, phi, work, budget, output, queue);
                                          return output;
                                      } else if constexpr (std::is_pointer_v<Output>) {

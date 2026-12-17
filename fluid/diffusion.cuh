@@ -51,28 +51,28 @@ namespace pyro {
         }
     };
 
-    template <DiffusionMethod method, KrylovMethod solver, typename Precision>
-        requires (solver != KrylovMethod::MGPCG)
+    template <DiffusionMethod method, typename Real, LinearMethod... solver>
+        requires ((method == DiffusionMethod::Explicit && std::is_void_v<Real> && sizeof...(solver) == 0) || (method != DiffusionMethod::Explicit && (std::same_as<Real, float> || std::same_as<Real, double>) && sizeof...(solver) == 1 && ((solver != LinearMethod::MGPCG && solver != LinearMethod::Multigrid) && ...)))
     struct Diffusion {
-        using Report = SolveReport<Precision>;
-
         static constexpr bool implicit = method != DiffusionMethod::Explicit;
-        static constexpr bool cached   = implicit && solver == KrylovMethod::CachedDiagonalPCG;
+        static constexpr bool cached   = ((solver == LinearMethod::CachedDiagonalPCG) || ...);
+        using Report                   = std::conditional_t<implicit, KrylovReport<Real>, void>;
         static constexpr float theta   = !implicit ? 0.f : method == DiffusionMethod::CrankNicolson ? .5f : 1.f;
 
         template <typename Lattice>
         struct Workspace {
             using Volume    = ControlVolume<Lattice>;
-            using Solver    = Krylov<typename Lattice::Domain, Precision, 256, 4096, Lattice::location>;
             using Reduction = TransformReduce<Volume::count, 256, 4096>;
 
-            static constexpr std::size_t alignment       = Solver::Workspace::alignment;
             static constexpr std::size_t solution_offset = implicit ? Volume::bytes : 0;
             static constexpr std::size_t inverse_offset  = solution_offset + Volume::bytes;
             static constexpr std::size_t solver_offset   = inverse_offset + (cached ? Volume::bytes : 0);
-            static constexpr std::size_t byte_count      = solver_offset + (implicit ? Solver::Workspace::byte_count : 0);
-
-            static constexpr std::size_t required_bytes(bool balance) { return byte_count + (balance ? Reduction::template byte_count<Budget> : 0); }
+            static constexpr std::size_t required_bytes(bool balance) {
+                std::size_t bytes = Volume::bytes;
+                if constexpr (implicit) bytes = solver_offset + Krylov<typename Lattice::Domain, Real, 256, 4096, Lattice::location>::Workspace::byte_count;
+                if (balance) bytes += Reduction::template byte_count<FluxBudget>;
+                return bytes;
+            }
         };
 
         template <typename Lattice>
@@ -113,7 +113,7 @@ namespace pyro {
         void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream) const
             requires (!implicit)
         {
-            apply(src, dst, dt, scratch, stream, FixedBudget{}, nullptr, 0.f, 1.f, nullptr);
+            apply(src, dst, dt, scratch, stream, nullptr, nullptr, 0.f, 1.f, nullptr);
         }
 
         template <typename Read, typename Write, typename Iterations, typename Balance>
@@ -128,12 +128,13 @@ namespace pyro {
             Work::Volume::template launch<Assemble>(stream, src, rhs.write_view(), matrix, scale, bc.start, bc.end, inverse);
             Solution<typename Read::Lattice> x{reinterpret_cast<float*>(scratch + Work::solution_offset)};
             if constexpr (implicit) {
-                typename Work::Solver::Workspace work(scratch + Work::solver_offset);
+                using Solver = Krylov<typename Read::Lattice::Domain, Real, 256, 4096, Read::Lattice::location>;
+                typename Solver::Workspace work(scratch + Work::solver_offset);
                 const auto solve = [&](auto diagonal) {
                     if constexpr (std::same_as<Iterations, FixedBudget>) {
-                        Work::Solver::template solve_fixed<solver, InitialGuess::Zero, MultigridProjection::Fused>(matrix, rhs.read_view(), x, work, budget, report, stream, diagonal);
+                        Solver::template solve_fixed<solver..., InitialGuess::Zero>(matrix, rhs.read_view(), x, work, budget, report, stream, diagonal);
                     } else {
-                        Work::Solver::template solve_until<solver, InitialGuess::Zero, MultigridProjection::Fused>(matrix, rhs.read_view(), x, work, budget, *report, stream, diagonal);
+                        Solver::template solve_until<solver..., InitialGuess::Zero>(matrix, rhs.read_view(), x, work, budget, *report, stream, diagonal);
                     }
                 };
                 if constexpr (cached) solve(Solution<typename Read::Lattice>{inverse}.read_view());
@@ -141,7 +142,7 @@ namespace pyro {
             }
             if constexpr (!std::is_null_pointer_v<Balance>) {
                 const Exchange<Read, decltype(x.read_view())> op{src, x.read_view(), bc, coefficient};
-                Work::Reduction::template apply<false>(op, exchange, scratch + Work::byte_count, stream, nullptr);
+                Work::Reduction::template apply<false>(op, exchange, scratch + Work::required_bytes(false), stream, nullptr);
             }
             Work::Volume::template launch<Copy>(stream, x.read_view(), dst);
         }
@@ -173,13 +174,13 @@ namespace pyro {
 
         template <typename Read, typename Solved>
         struct Exchange {
-            using Partial = Budget;
+            using Partial = FluxBudget;
             Read old;
             Solved next;
             DiffusionBoundary boundary;
             float coefficient;
 
-            __device__ void accumulate(Budget& sum, unsigned i) const {
+            __device__ void accumulate(FluxBudget& sum, unsigned i) const {
                 static_assert(Read::Lattice::location == Location::Cell);
                 const int3 p        = ControlVolume<typename Read::Lattice>::index(i);
                 const double volume = Read::Lattice::Domain::cell_volume;
@@ -203,7 +204,7 @@ namespace pyro {
                 direction.template operator()<Axis::Z>(sum.low_z, sum.high_z);
             }
 
-            __device__ void finish(Budget sum, Budget& result) const { result = sum; }
+            __device__ void finish(FluxBudget sum, FluxBudget& result) const { result = sum; }
         };
     };
 
@@ -232,13 +233,17 @@ namespace pyro {
 
         template <typename Vector>
         static constexpr std::size_t byte_count() {
-            if constexpr (Vector::is_packed) return Operator::template Workspace<typename Vector::Packed>::byte_count;
-            else return std::max({Operator::template Workspace<typename Vector::X>::byte_count, Operator::template Workspace<typename Vector::Y>::byte_count, Operator::template Workspace<typename Vector::Z>::byte_count});
+            if constexpr (Vector::is_packed) return Operator::template Workspace<typename Vector::Packed>::required_bytes(false);
+            else return std::max({Operator::template Workspace<typename Vector::X>::required_bytes(false), Operator::template Workspace<typename Vector::Y>::required_bytes(false), Operator::template Workspace<typename Vector::Z>::required_bytes(false)});
         }
 
         template <typename Read, typename Write, typename Iterations>
         void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, Iterations budget, Report* reports, float from, float to) const {
-            const auto pass = [&]<Axis axis>() { components[int(axis)].apply(Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), dt, scratch, stream, budget, reports ? reports + int(axis) : nullptr, from, to, nullptr); };
+            const auto pass = [&]<Axis axis>() {
+                Report* report = nullptr;
+                if constexpr (implicit) report = reports + int(axis);
+                components[int(axis)].apply(Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), dt, scratch, stream, budget, report, from, to, nullptr);
+            };
             pass.template operator()<Axis::X>();
             pass.template operator()<Axis::Y>();
             pass.template operator()<Axis::Z>();

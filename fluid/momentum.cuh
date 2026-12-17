@@ -19,7 +19,7 @@ namespace pyro {
         }
 
         template <typename Old, typename Read, typename Write, typename Faces>
-        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, const BoundaryValues<float3>& exterior, unsigned walls, Budget* budget) {
+        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, const BoundaryValues<float3>& exterior, unsigned walls, FluxBudget* budget) {
             const auto component = [&]<Axis axis>() {
                 using Direction = FieldAxis<typename Faces::FieldType::X, axis>;
                 const FluxBoundary bc{{Direction::component(exterior.x_low), Direction::component(exterior.x_high), Direction::component(exterior.y_low), Direction::component(exterior.y_high), Direction::component(exterior.z_low), Direction::component(exterior.z_high)}, walls};
