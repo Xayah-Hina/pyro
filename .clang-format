@@ -25,8 +25,13 @@ AllowShortIfStatementsOnASingleLine: AllIfsAndElse
 AllowShortLoopsOnASingleLine: true
 AllowShortCaseLabelsOnASingleLine: true
 InsertNewlineAtEOF: true
+KeepEmptyLines:
+  AtStartOfBlock: false
+  AtStartOfFile: false
+  AtEndOfFile: false
 MaxEmptyLinesToKeep: 1
 NamespaceIndentation: All
+WrapNamespaceBodyWithEmptyLines: Never
 PackConstructorInitializers: Never
 PointerAlignment: Left
 FixNamespaceComments: false

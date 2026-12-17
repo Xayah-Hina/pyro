@@ -15,7 +15,6 @@ namespace pyro {
     namespace detail {
         template <VorticityStorage storage, typename Faces>
         struct ConfinementField {
-
             static constexpr bool cached = storage == VorticityStorage::Cached;
             using Cell                   = Field<typename Faces::FieldType::Domain, std::conditional_t<cached, FP32x4, FP32>, Location::Cell, Storage::Linear, NoGhost>;
 

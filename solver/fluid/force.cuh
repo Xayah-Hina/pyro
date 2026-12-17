@@ -10,7 +10,6 @@
 namespace pyro {
     template <VelocityMode mode, typename Input, typename Mask>
     struct VelocitySource {
-        static constexpr bool finite_update = mode != VelocityMode::Acceleration;
         Input value;
         Mask mask  = 1.f;
         float rate = 1.f;
@@ -79,12 +78,6 @@ namespace pyro {
     };
 
     namespace detail {
-        template <typename Term>
-        inline constexpr bool stage_force = [] {
-            if constexpr (requires { Term::finite_update; }) return !Term::finite_update;
-            else return true;
-        }();
-
         template <Axis axis, typename Write, typename... Terms>
         __global__ void apply_forces(Write target, IndexBox box, float dt, Terms... terms) {
             int3 index;

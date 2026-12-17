@@ -25,7 +25,7 @@ namespace pyro {
             static constexpr auto h    = Domain::spacing;
             static constexpr int3 resolution{n.x / ratio, n.y / ratio, n.z / ratio};
             static constexpr float3 origin = Domain::origin;
-            static constexpr float3 spacing{h.x * ratio, h.y* ratio, h.z* ratio};
+            static constexpr float3 spacing{h.x * ratio, h.y * ratio, h.z * ratio};
         };
     }
 
@@ -57,9 +57,7 @@ namespace pyro {
             float omega      = method == RelaxationMethod::WeightedJacobi ? 2.f / 3.f : 1.f;
         };
 
-        struct Report : SolveReport<T> {
-            int cycles;
-        };
+        using Report = SolveReport<T>;
 
         struct Workspace;
 
@@ -107,13 +105,12 @@ namespace pyro {
         }
 
         struct Statistics {
-            T rhs{}, rhs_squared{}, squared{}, peak{};
+            T rhs{}, rhs_squared{}, squared{};
 
             __device__ void operator+=(const Statistics& other) {
                 rhs += other.rhs;
                 rhs_squared += other.rhs_squared;
                 squared += other.squared;
-                peak = cuda::std::fmax(peak, other.peak);
             }
         };
 
@@ -142,18 +139,15 @@ namespace pyro {
                     r -= matrix.apply(x, index);
                 }
                 sum.squared += T(r) * T(r);
-                sum.peak = cuda::std::fmax(sum.peak, cuda::std::abs(T(r)));
             }
 
             __device__ void finish(const Partial& sum, Report& report) const {
-                constexpr T count       = T(Mean<0>::count);
-                report.cycles           = cycles;
-                report.true_rms         = cuda::std::sqrt(sum.squared / count);
-                report.maximum_absolute = sum.peak;
+                constexpr T count = T(Mean<0>::count);
+                report.iterations = cycles;
+                report.true_rms   = cuda::std::sqrt(sum.squared / count);
                 if constexpr (initial) {
-                    report.rhs_mean    = sum.rhs / count;
-                    report.rhs_rms     = cuda::std::sqrt(sum.rhs_squared / count);
-                    report.initial_rms = report.true_rms;
+                    report.rhs_mean = sum.rhs / count;
+                    report.rhs_rms  = cuda::std::sqrt(sum.rhs_squared / count);
                 }
                 const T threshold = cuda::std::fmax(absolute, relative * report.rhs_rms);
                 report.assess(threshold, matrix.has_constant_nullspace, tolerance, last);

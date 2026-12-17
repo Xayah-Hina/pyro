@@ -22,7 +22,7 @@ export namespace pyro::app {
             : size{unsigned(simulation.domain.resolution[0]), unsigned(simulation.domain.resolution[1]), unsigned(simulation.domain.resolution[2])},
               density(device, size, vk::Format::eR16Sfloat, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage, true),
               device(device),
-              stream(simulation.stream),
+              simulation(simulation),
               source(simulation.fields[field]),
               release(device.command()) {
             vk::ExportSemaphoreCreateInfo share{.handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32};
@@ -33,14 +33,14 @@ export namespace pyro::app {
             release.end();
             const std::unique_ptr<void, decltype(&CloseHandle)> memory(device.logical.getMemoryWin32HandleKHR({.memory = *density.memory, .handleType = Image::handle_type}), CloseHandle);
             const std::unique_ptr<void, decltype(&CloseHandle)> semaphore(device.logical.getSemaphoreWin32HandleKHR({.semaphore = *timeline, .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32}), CloseHandle);
-            cuda.bind(memory.get(), semaphore.get(), density.bytes, simulation.domain.resolution, source.read(), channel, profile);
+            cuda.bind(memory.get(), semaphore.get(), density.bytes, simulation.domain.resolution, source[simulation.current], channel, profile);
         }
 
         void publish() {
             const vk::CommandBufferSubmitInfo submit{.commandBuffer = *release};
             const vk::SemaphoreSubmitInfo signal{.semaphore = *timeline, .value = ready + 1, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
             device.queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &submit, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal});
-            cuda.publish(stream, source.read(), ready + 1);
+            cuda.publish(simulation.stream, source[simulation.current], ready + 1);
             ready += 2;
             pending = true;
         }
@@ -61,8 +61,8 @@ export namespace pyro::app {
 
     private:
         Device& device;
-        cudaStream_t stream;
-        const SimulationField& source;
+        const Simulation& simulation;
+        const std::array<FieldView, 2>& source;
         vk::raii::CommandBuffer release;
     };
 }

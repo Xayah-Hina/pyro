@@ -1,7 +1,6 @@
 #ifndef PYRO_SOLVER_FLUID_DIFFUSION_CUH
 #define PYRO_SOLVER_FLUID_DIFFUSION_CUH
 #include "flow_boundary.cuh"
-#include "integration.cuh"
 #include "solver/grid/control_volume.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/linear/helmholtz.cuh"
@@ -58,22 +57,19 @@ namespace pyro {
     struct Diffusion {
         static constexpr bool implicit = method != DiffusionMethod::Explicit;
         static constexpr bool cached   = ((solver == LinearMethod::CachedDiagonalPCG) || ...);
-        using Report                   = std::conditional_t<implicit, KrylovReport<Real>, void>;
+        using Report                   = std::conditional_t<implicit, SolveReport<Real>, void>;
         static constexpr float theta   = !implicit ? 0.f : method == DiffusionMethod::CrankNicolson ? .5f : 1.f;
 
         template <typename Lattice>
         struct Workspace {
-            using Volume    = ControlVolume<Lattice>;
-            using Reduction = TransformReduce<Volume::count, 256, 4096>;
+            using Volume = ControlVolume<Lattice>;
 
             static constexpr std::size_t solution_offset = implicit ? Volume::bytes : 0;
             static constexpr std::size_t inverse_offset  = solution_offset + Volume::bytes;
             static constexpr std::size_t solver_offset   = inverse_offset + (cached ? Volume::bytes : 0);
-            static constexpr std::size_t required_bytes(bool balance) {
-                std::size_t bytes = Volume::bytes;
-                if constexpr (implicit) bytes = solver_offset + Krylov<typename Lattice::Domain, Real, 256, 4096, Lattice::location>::Workspace::byte_count;
-                if (balance) bytes += Reduction::template byte_count<FluxBudget>;
-                return bytes;
+            static constexpr std::size_t byte_count() {
+                if constexpr (implicit) return solver_offset + Krylov<typename Lattice::Domain, Real, 256, 4096, Lattice::location>::Workspace::byte_count;
+                else return Volume::bytes;
             }
         };
 
@@ -115,11 +111,11 @@ namespace pyro {
         void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream) const
             requires (!implicit)
         {
-            apply(src, dst, dt, scratch, stream, nullptr, nullptr, 0.f, 1.f, nullptr);
+            apply(src, dst, dt, scratch, stream, nullptr, nullptr, 0.f, 1.f);
         }
 
-        template <typename Read, typename Write, typename Iterations, typename Balance>
-        void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, Iterations budget, Report* report, float from, float to, Balance exchange) const {
+        template <typename Read, typename Write, typename Iterations>
+        void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, Iterations budget, Report* report, float from, float to) const {
             using Work        = Workspace<typename Read::Lattice>;
             const float scale = coefficient * dt;
             const Helmholtz<typename Read::Lattice> matrix{boundary.conditions, theta * scale};
@@ -141,10 +137,6 @@ namespace pyro {
                 };
                 if constexpr (cached) solve(Solution<typename Read::Lattice>{inverse}.read_view());
                 else solve(nullptr);
-            }
-            if constexpr (!std::is_null_pointer_v<Balance>) {
-                const Exchange<Read, decltype(x.read_view())> op{src, x.read_view(), bc, coefficient};
-                Work::Reduction::template apply<false>(op, exchange, scratch + Work::required_bytes(false), stream, nullptr);
             }
             Work::Volume::template launch<Copy>(stream, x.read_view(), dst);
         }
@@ -173,41 +165,6 @@ namespace pyro {
                 dst.store(p, src.load(p));
             }
         };
-
-        template <typename Read, typename Solved>
-        struct Exchange {
-            using Partial = FluxBudget;
-            Read old;
-            Solved next;
-            DiffusionBoundary boundary;
-            float coefficient;
-
-            __device__ void accumulate(FluxBudget& sum, unsigned i) const {
-                static_assert(Read::Lattice::location == Location::Cell);
-                const int3 p        = ControlVolume<typename Read::Lattice>::index(i);
-                const double volume = Read::Lattice::Domain::cell_volume;
-                const double q      = old.load(p);
-                sum.mass += q * volume;
-                const auto direction = [&]<Axis axis>(double& low, double& high) {
-                    using Geometry  = FieldAxis<typename Read::Lattice, axis>;
-                    const auto flux = [&](Side side) {
-                        const auto rule    = boundary.conditions.at(axis, side);
-                        const auto a       = rule.affine(.5f * Geometry::spacing, boundary.start.at(axis, side));
-                        const auto b       = rule.affine(.5f * Geometry::spacing, boundary.end.at(axis, side));
-                        const double left  = (1. - a.scale) * q - a.bias;
-                        const double right = (1. - b.scale) * next.load(p) - b.bias;
-                        return coefficient * volume * ((1. - theta) * left + theta * right) / (double(Geometry::spacing) * Geometry::spacing);
-                    };
-                    if (Geometry::component(p) == 0) low += flux(Side::Low);
-                    if (Geometry::component(p) == Geometry::count - 1) high += flux(Side::High);
-                };
-                direction.template operator()<Axis::X>(sum.low_x, sum.high_x);
-                direction.template operator()<Axis::Y>(sum.low_y, sum.high_y);
-                direction.template operator()<Axis::Z>(sum.low_z, sum.high_z);
-            }
-
-            __device__ void finish(FluxBudget sum, FluxBudget& result) const { result = sum; }
-        };
     };
 
     template <typename Operator>
@@ -235,8 +192,8 @@ namespace pyro {
 
         template <typename Vector>
         static constexpr std::size_t byte_count() {
-            if constexpr (Vector::is_packed) return Operator::template Workspace<typename Vector::Packed>::required_bytes(false);
-            else return std::max({Operator::template Workspace<typename Vector::X>::required_bytes(false), Operator::template Workspace<typename Vector::Y>::required_bytes(false), Operator::template Workspace<typename Vector::Z>::required_bytes(false)});
+            if constexpr (Vector::is_packed) return Operator::template Workspace<typename Vector::Packed>::byte_count();
+            else return std::max({Operator::template Workspace<typename Vector::X>::byte_count(), Operator::template Workspace<typename Vector::Y>::byte_count(), Operator::template Workspace<typename Vector::Z>::byte_count()});
         }
 
         template <typename Read, typename Write, typename Iterations>
@@ -244,7 +201,7 @@ namespace pyro {
             const auto pass = [&]<Axis axis>() {
                 Report* report = nullptr;
                 if constexpr (implicit) report = reports + int(axis);
-                components[int(axis)].apply(Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), dt, scratch, stream, budget, report, from, to, nullptr);
+                components[int(axis)].apply(Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), dt, scratch, stream, budget, report, from, to);
             };
             pass.template operator()<Axis::X>();
             pass.template operator()<Axis::Y>();

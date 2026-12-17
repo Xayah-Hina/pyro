@@ -1,4 +1,5 @@
 #include <Windows.h>
+#include <cuda/stream>
 #include <dwmapi.h>
 
 import std;
@@ -42,6 +43,9 @@ namespace pyro::app {
             auto surface = device.instance.createWin32SurfaceKHR({.hinstance = GetModuleHandleW(nullptr), .hwnd = window});
             if (!device.physical.getSurfaceSupportKHR(device.family, *surface)) throw std::runtime_error("Queue cannot present");
 
+            const cuda::stream_ref stream{simulation.stream};
+            const auto gpu = stream.device();
+            const cuda::timed_event step_begin{gpu}, step_end{gpu};
             Volume volume(device, simulation, settings.field, settings.channel, true);
             Renderer renderer(device, volume, simulation.domain, initial_size);
             Hud hud(device, simulation, settings.title);
@@ -91,7 +95,9 @@ namespace pyro::app {
 
                     const bool publish = (!paused || !volume.ready) && !volume.pending;
                     if (publish) {
+                        step_begin.record(stream);
                         simulation.advance(paused ? 0u : 1u);
+                        step_end.record(stream);
                         volume.publish();
                     }
                     const auto completed = device.logical.waitForFences(*fence, true, ~std::uint64_t{});
@@ -103,7 +109,7 @@ namespace pyro::app {
                         if (result == vk::Result::eSuboptimalKHR) resized = true;
                         command.reset();
                         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-                        hud.prepare(*command, GetDpiForWindow(window), simulation.metrics, paused);
+                        hud.prepare(*command, GetDpiForWindow(window), simulation, paused);
                         const auto margin = static_cast<LONG>(hud.geometry.margin);
                         drag              = {margin, margin, margin + static_cast<LONG>(hud.extent.width), margin + static_cast<LONG>(hud.extent.height)};
 
@@ -132,12 +138,10 @@ namespace pyro::app {
 
                         if (publish) simulation.check();
                         device.logical.resetFences(*fence);
-                        const bool updated = volume.pending;
                         volume.submit(*command, *fence, *acquired, *finished[index]);
-                        if (updated) simulation.collect();
                         const auto presented = device.queue.presentKHR({.waitSemaphoreCount = 1, .pWaitSemaphores = &*finished[index], .swapchainCount = 1, .pSwapchains = &*chain, .pImageIndices = &index});
                         if (presented == vk::Result::eSuboptimalKHR) resized = true;
-                        if (!paused) hud.presented(simulation.metrics, volume.cuda.elapsed());
+                        if (!paused) hud.presented((step_end - step_begin).count() * 1.e-6, volume.cuda.elapsed());
                         redraw = false;
                     } catch (const vk::OutOfDateKHRError&) {
                         if (publish && volume.pending) simulation.check();
@@ -245,7 +249,7 @@ namespace pyro::app {
 int wmain(int argc, wchar_t** argv) try {
     if (argc != 2) throw std::runtime_error("Usage: editor scene.usda");
     const auto scene = pyro::app::Scene::read(argv[1]);
-    pyro::Simulation::run(scene.simulation, true, [&](auto& simulation) { pyro::app::Editor{simulation, scene.view}.run(); });
+    pyro::Simulation::run(scene.simulation, [&](auto& simulation) { pyro::app::Editor{simulation, scene.view}.run(); });
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

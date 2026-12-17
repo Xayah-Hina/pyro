@@ -17,12 +17,6 @@
 namespace pyro {
     enum struct MultigridProjection : unsigned char { Fused, Separate };
 
-    template <typename T>
-    struct KrylovReport : SolveReport<T> {
-        int iterations, restarts, preconditioner_applications;
-        T recursive_rms;
-    };
-
     namespace detail {
         template <typename View, typename Domain, Location site, bool writable>
         concept KrylovVector = FieldView<View, writable> && OnGrid<View, Domain> && std::same_as<typename View::FieldType::Format, FP32> && (View::FieldType::location == site && View::FieldType::layout != Storage::Array);
@@ -55,7 +49,7 @@ namespace pyro {
     template <typename Domain, typename T, int threads, unsigned block_limit, Location site>
         requires (std::same_as<T, float> || std::same_as<T, double>)
     struct Krylov {
-        using Report = KrylovReport<T>;
+        using Report = SolveReport<T>;
 
         struct Workspace;
 
@@ -128,7 +122,6 @@ namespace pyro {
 
             template <bool multigrid>
             __device__ void assess(bool projected, bool last) {
-                report.recursive_rms = cuda::std::sqrt(squared / T(count));
                 if (report.status == SolveStatus::Breakdown) return;
                 report.assess(threshold, projected, use_tolerance, last);
                 if (!solve_failed(report.status) && report.status != SolveStatus::Converged && (multigrid ? squared : rho) == T(0)) report.status = projected && !use_tolerance && report.rhs_mean != T(0) ? SolveStatus::IncompatibleRhs : SolveStatus::Breakdown;
@@ -137,14 +130,13 @@ namespace pyro {
         };
 
         struct Statistics {
-            T rhs{}, rhs_squared{}, residual{}, squared{}, peak{}, rho{};
+            T rhs{}, rhs_squared{}, residual{}, squared{}, rho{};
 
             __device__ void operator+=(const Statistics& other) {
                 rhs += other.rhs;
                 rhs_squared += other.rhs_squared;
                 residual += other.residual;
                 squared += other.squared;
-                peak = cuda::std::fmax(peak, other.peak);
                 rho += other.rho;
             }
         };
@@ -215,7 +207,6 @@ namespace pyro {
                 if constexpr (!restart) {
                     sum.rhs += T(b);
                     sum.rhs_squared += T(b) * T(b);
-                    sum.peak = cuda::std::fmax(sum.peak, cuda::std::abs(T(r)));
                 }
                 if constexpr (!restart || !projected || Precondition::multigrid) sum.squared += T(r) * T(r);
                 if constexpr (projected) {
@@ -228,17 +219,13 @@ namespace pyro {
             }
 
             __device__ void finish(const Partial& sum, State& s) const {
-                if constexpr (restart) {
-                    ++s.report.restarts;
-                } else {
-                    s                         = {};
-                    s.report.rhs_mean         = sum.rhs / T(count);
-                    s.report.rhs_rms          = cuda::std::sqrt(sum.rhs_squared / T(count));
-                    s.report.initial_rms      = cuda::std::sqrt(sum.squared / T(count));
-                    s.report.true_rms         = s.report.initial_rms;
-                    s.report.maximum_absolute = sum.peak;
-                    s.use_tolerance           = use_tolerance;
-                    s.threshold               = cuda::std::fmax(absolute, relative * s.report.rhs_rms);
+                if constexpr (!restart) {
+                    s                 = {};
+                    s.report.rhs_mean = sum.rhs / T(count);
+                    s.report.rhs_rms  = cuda::std::sqrt(sum.rhs_squared / T(count));
+                    s.report.true_rms = cuda::std::sqrt(sum.squared / T(count));
+                    s.use_tolerance   = use_tolerance;
+                    s.threshold       = cuda::std::fmax(absolute, relative * s.report.rhs_rms);
                 }
                 if constexpr (Precondition::multigrid) {
                     s.prepare(sum.squared, sum.residual / T(count));
@@ -246,7 +233,6 @@ namespace pyro {
                 } else if constexpr (projected) {
                     s.residual_mean = sum.residual / T(count);
                 } else {
-                    if constexpr (!Precondition::identity) ++s.report.preconditioner_applications;
                     s.update(sum.rho, sum.squared, true);
                     if constexpr (!restart) s.template assess<false>(false, false);
                 }
@@ -310,7 +296,6 @@ namespace pyro {
                 else if constexpr (Precondition::multigrid) s.prepare(sum, T(0));
                 else if constexpr (projected) s.residual_mean = sum / T(count);
                 else {
-                    if constexpr (!Precondition::identity) ++s.report.preconditioner_applications;
                     s.update(sum.rho, sum.squared, false);
                 }
             }
@@ -354,7 +339,6 @@ namespace pyro {
                         rho -= sum.residual * s.z_mean;
                     }
                 }
-                if constexpr (!Precondition::identity) ++s.report.preconditioner_applications;
                 if constexpr (Precondition::multigrid) s.needs_preconditioner = false;
                 s.update(rho, sum.squared, reset);
                 if constexpr (reset && !Precondition::multigrid)
@@ -365,11 +349,10 @@ namespace pyro {
         template <bool projected, bool multigrid, typename Op, typename Rhs, typename Read>
         struct Inspect {
             struct Partial {
-                T squared{}, peak{}, recursive{};
+                T squared{}, recursive{};
 
                 __device__ void operator+=(const Partial& other) {
                     squared += other.squared;
-                    peak = cuda::std::fmax(peak, other.peak);
                     if constexpr (multigrid && projected) recursive += other.recursive;
                 }
             };
@@ -385,7 +368,6 @@ namespace pyro {
             __device__ void accumulate(Partial& sum, unsigned i) const {
                 const T r = op.residual(x, rhs, ControlVolume<Vector>::index(i));
                 sum.squared += r * r;
-                sum.peak = cuda::std::fmax(sum.peak, cuda::std::abs(r));
                 if constexpr (multigrid && projected) {
                     const T value = static_cast<float>(T(residual[i]) - *mean);
                     sum.recursive += value * value;
@@ -393,8 +375,7 @@ namespace pyro {
             }
 
             __device__ void finish(const Partial& sum, State& s) const {
-                s.report.true_rms         = cuda::std::sqrt(sum.squared / T(count));
-                s.report.maximum_absolute = sum.peak;
+                s.report.true_rms = cuda::std::sqrt(sum.squared / T(count));
                 if constexpr (multigrid && projected) s.squared = sum.recursive;
                 s.template assess<multigrid>(projected, last);
                 *output = s.report;

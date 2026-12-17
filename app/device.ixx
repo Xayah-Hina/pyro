@@ -106,5 +106,4 @@ export namespace pyro::app {
             command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &change});
         }
     };
-
 }

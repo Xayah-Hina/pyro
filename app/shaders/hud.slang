@@ -8,7 +8,6 @@ struct Layout {
     uint stride;
     uint rows;
     uint simulation;
-    uint transfer;
 };
 
 [[vk::push_constant]] ConstantBuffer<Layout> layout;
@@ -31,13 +30,8 @@ struct Layout {
     if (!title) {
         y -= layout.title_height;
         const uint first = (layout.simulation - 1) * layout.height;
-        const uint last  = (layout.transfer - 1) * layout.height;
         if (y >= first) {
             if (y < first + layout.gap) return;
-            y -= layout.gap;
-        }
-        if (y >= last) {
-            if (y < last + layout.gap) return;
             y -= layout.gap;
         }
         row = 1 + y / layout.height;
@@ -50,8 +44,7 @@ struct Layout {
     const uint x         = (code - 32) * width + id.x % width;
     const float coverage = atlas.Load(int3(x, y, 0));
     if (coverage == 0.0) return;
-    const bool total  = row == layout.simulation || row >= layout.transfer;
-    const float shade = title ? 0.97 : row == 1 ? 0.62 : total ? 0.87 : column >= 16 ? 0.81 : 0.65;
+    const float shade = title ? 0.97 : row == 1 ? 0.62 : row >= layout.simulation ? 0.87 : 0.65;
     const float3 base = color[pixel].rgb;
-    color[pixel] = float4(lerp(base, float3(shade), coverage), 1.0);
+    color[pixel]      = float4(lerp(base, float3(shade), coverage), 1.0);
 }

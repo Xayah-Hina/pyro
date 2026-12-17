@@ -30,7 +30,6 @@ add_library(pyro_solver STATIC
         solver/core/memory.cuh
         solver/core/memory.cu
         solver/core/reduction.cuh
-        solver/core/timing.cuh
 
         solver/grid/types.cuh
         solver/grid/grid.cuh
@@ -76,9 +75,12 @@ add_library(pyro_solver STATIC
         solver/fluid/confinement.cuh
 
         solver/step.cuh
+        solver/velocity_stage.cuh
+        solver/pressure_stage.cuh
+        solver/force_stage.cuh
+        solver/field_stage.cuh
         solver/time_step.cuh
         solver/execution_status.cuh
-        solver/diagnostics.cuh
         solver/config.cuh
         solver/specializations.cuh
         solver/initialization.cuh

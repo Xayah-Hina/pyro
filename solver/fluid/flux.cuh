@@ -2,7 +2,6 @@
 #define PYRO_SOLVER_FLUID_FLUX_CUH
 #include "flow_boundary.cuh"
 #include "integration.cuh"
-#include "solver/core/reduction.cuh"
 #include "solver/grid/control_volume.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/reconstruction.cuh"
@@ -74,11 +73,8 @@ namespace pyro {
             static constexpr std::size_t flux_bytes = storage == FluxStorage::Stored ? x + y + z : 0;
             static constexpr std::size_t alignment  = alignof(float2);
             static constexpr std::size_t byte_count = flux_bytes + (limit == FluxLimit::None ? 0 : 2 * ControlVolume<Lattice>::bytes);
-            using Reduction                         = TransformReduce<ControlVolume<Lattice>::count, 256, 4096>;
 
             std::byte* data;
-
-            static constexpr std::size_t required_bytes(bool balance) { return byte_count + (balance ? Reduction::template byte_count<FluxBudget> : 0); }
 
             template <Axis axis>
             __device__ float& flux(int3 p) const {
@@ -161,24 +157,6 @@ namespace pyro {
                 };
                 return derivative.template operator()<Axis::X>() + derivative.template operator()<Axis::Y>() + derivative.template operator()<Axis::Z>();
             }
-
-            using Partial = FluxBudget;
-
-            __device__ void accumulate(FluxBudget& sum, unsigned i) const {
-                const int3 p        = Volume::index(i);
-                const double volume = double(Volume::weight(p)) * Lattice::Domain::cell_volume;
-                sum.mass += volume * field.load(p);
-                const auto side = [&]<Axis axis>(double& low, double& upper) {
-                    const double area = volume / (FieldAxis<Lattice, axis>::spacing * Volume::template fraction<axis>(p));
-                    if (FieldAxis<Lattice, axis>::component(p) == 0) low -= area * limited<axis>(p);
-                    if (FieldAxis<Lattice, axis>::component(p) == FieldAxis<Lattice, axis>::count - 1) upper += area * limited<axis>(Interface<Lattice, axis>::right(p));
-                };
-                side.template operator()<Axis::X>(sum.low_x, sum.high_x);
-                side.template operator()<Axis::Y>(sum.low_y, sum.high_y);
-                side.template operator()<Axis::Z>(sum.low_z, sum.high_z);
-            }
-
-            __device__ void finish(FluxBudget sum, FluxBudget& output) const { output = sum; }
         };
 
         struct Store {
@@ -244,37 +222,36 @@ namespace pyro {
         };
 
         template <typename Old, typename Read, typename Write, typename Faces>
-        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, FluxBudget* budget, float decay) {
+        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, float decay) {
             static_assert(Read::Lattice::location == Write::Lattice::location && Read::Lattice::location == Old::Lattice::location);
             static_assert(std::same_as<typename Read::Lattice::Domain, typename Faces::FieldType::Domain>);
             const Transport<Read, Faces> op{src, faces, bc, {scratch}};
             if constexpr (storage == FluxStorage::Stored) ControlVolume<typename Read::Lattice>::template launch<Store>(stream, op);
             if constexpr (limit != FluxLimit::None) ControlVolume<typename Read::Lattice>::template launch<Ratios>(stream, op, dt, decay);
-            if (budget) Workspace<typename Read::Lattice>::Reduction::template apply<false>(op, budget, scratch + Workspace<typename Read::Lattice>::byte_count, stream, nullptr);
             ControlVolume<typename Read::Lattice>::template launch<Update>(stream, op, initial, dst, stage, dt);
         }
 
         template <Integration method, typename Lattice>
-        static constexpr std::size_t byte_count(bool balance) {
-            return Workspace<Lattice>::required_bytes(balance) + (method == Integration::Euler ? 0 : ControlVolume<Lattice>::bytes);
+        static constexpr std::size_t byte_count() {
+            return Workspace<Lattice>::byte_count + (method == Integration::Euler ? 0 : ControlVolume<Lattice>::bytes);
         }
 
         template <Integration method, typename Read, typename Write, typename Faces>
-        static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary, FluxBudget* budget) {
+        static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary) {
             static_assert(limit == FluxLimit::None || method != Integration::Midpoint);
             constexpr int count = Stage::count(method);
             const auto bc       = [&](int index) {
                 if constexpr (std::same_as<std::remove_cvref_t<decltype(boundary)>, FluxBoundary>) return boundary;
                 else return boundary(Stage::at(method, index).input);
             };
-            if constexpr (count == 1) apply(src, src, dst, faces, Stage::at(method, 0), dt, scratch, stream, bc(0), budget, 0.f);
+            if constexpr (count == 1) apply(src, src, dst, faces, Stage::at(method, 0), dt, scratch, stream, bc(0), 0.f);
             else {
                 typename ControlVolume<typename Read::Lattice>::Scalar::WriteView temp{{reinterpret_cast<float*>(scratch)}};
                 auto* work = scratch + ControlVolume<typename Read::Lattice>::bytes;
-                if constexpr (count == 3) apply(src, src, dst, faces, Stage::at(method, 0), dt, work, stream, bc(0), budget, 0.f);
-                if constexpr (count == 3) apply(src, dst, temp, faces, Stage::at(method, 1), dt, work, stream, bc(1), budget ? budget + 1 : nullptr, 0.f);
-                else apply(src, src, temp, faces, Stage::at(method, 0), dt, work, stream, bc(0), budget, 0.f);
-                apply(src, temp, dst, faces, Stage::at(method, count - 1), dt, work, stream, bc(count - 1), budget ? budget + count - 1 : nullptr, 0.f);
+                if constexpr (count == 3) apply(src, src, dst, faces, Stage::at(method, 0), dt, work, stream, bc(0), 0.f);
+                if constexpr (count == 3) apply(src, dst, temp, faces, Stage::at(method, 1), dt, work, stream, bc(1), 0.f);
+                else apply(src, src, temp, faces, Stage::at(method, 0), dt, work, stream, bc(0), 0.f);
+                apply(src, temp, dst, faces, Stage::at(method, count - 1), dt, work, stream, bc(count - 1), 0.f);
             }
         }
     };
@@ -285,18 +262,17 @@ namespace pyro {
         using Op = Flux<scheme, slope, storage, FluxLimit::None, form>;
 
         template <typename Velocity>
-        static constexpr std::size_t byte_count(bool budget) {
-            const auto bytes = [budget]<typename Lattice>() { return Op::template Workspace<Lattice>::required_bytes(budget); };
-            if constexpr (Velocity::is_packed) return bytes.template operator()<typename Velocity::Packed>();
-            else return std::max({bytes.template operator()<typename Velocity::X>(), bytes.template operator()<typename Velocity::Y>(), bytes.template operator()<typename Velocity::Z>()});
+        static constexpr std::size_t byte_count() {
+            if constexpr (Velocity::is_packed) return Op::template Workspace<typename Velocity::Packed>::byte_count;
+            else return std::max({Op::template Workspace<typename Velocity::X>::byte_count, Op::template Workspace<typename Velocity::Y>::byte_count, Op::template Workspace<typename Velocity::Z>::byte_count});
         }
 
         template <typename Old, typename Read, typename Write, typename Faces>
-        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, const BoundaryValues<float3>& exterior, unsigned walls, FluxBudget* budget) {
+        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, const BoundaryValues<float3>& exterior, unsigned walls) {
             const auto component = [&]<Axis axis>() {
                 using Direction = FieldAxis<typename Faces::FieldType::X, axis>;
                 const FluxBoundary bc{{Direction::component(exterior.x_low), Direction::component(exterior.x_high), Direction::component(exterior.y_low), Direction::component(exterior.y_high), Direction::component(exterior.z_low), Direction::component(exterior.z_high)}, walls};
-                Op::apply(Channel<axis, Old>::select(initial), Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), faces, stage, dt, scratch, stream, bc, budget ? budget + int(axis) : nullptr, 0.f);
+                Op::apply(Channel<axis, Old>::select(initial), Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), faces, stage, dt, scratch, stream, bc, 0.f);
             };
             component.template operator()<Axis::X>();
             component.template operator()<Axis::Y>();

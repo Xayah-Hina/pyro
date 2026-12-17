@@ -23,26 +23,17 @@ namespace pyro::compiled {
 
     using Domain = Grid<CenteredUnitGrid<256>>;
 
-    using Faces    = VectorField<Domain, FP32, VectorLayout::MAC, Storage::Linear, NoGhost>;
-    using Cell     = Field<Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
-    using Matrix   = PoissonOperator<Domain, void>;
-    using MacEuler = Step<MacState<Faces>, PressureStage<Matrix, StepControl::Fixed, Cell>, Integration::Euler>;
+    using Faces  = VectorField<Domain, FP32, VectorLayout::MAC, Storage::Linear, NoGhost>;
+    using Cell   = Field<Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
+    using Matrix = PoissonOperator<Domain, void>;
 
-    using Steps = std::tuple<MacEuler>;
+    using Krylov64    = Krylov<Domain, double, 256, 4096, Location::Cell>;
+    using Multigrid64 = Multigrid<Domain, 6, IntergridMethod::Trilinear, RelaxationMethod::WeightedJacobi, void, double, ColorMapping::CompactX>;
 
-    template <typename Operator>
-    struct Pressure;
+    using Pressure = PressureStage<Matrix, KrylovIteration<LinearMethod::CG, Krylov64, Matrix, FixedBudget>, KrylovIteration<LinearMethod::DiagonalPCG, Krylov64, Matrix, FixedBudget>, KrylovIteration<LinearMethod::CachedDiagonalPCG, Krylov64, Matrix, FixedBudget>, MultigridIteration<Multigrid64, FixedBudget>, KrylovIteration<LinearMethod::MGPCG, Krylov64, Multigrid64, FixedBudget, MultigridProjection::Fused>>;
 
-    template <>
-    struct Pressure<Matrix> {
-        static constexpr std::array solvers{
-            PressureScheme{.method = LinearMethod::CG, .reduction = Precision::Double},
-            PressureScheme{.method = LinearMethod::DiagonalPCG, .reduction = Precision::Double},
-            PressureScheme{.method = LinearMethod::CachedDiagonalPCG, .reduction = Precision::Double},
-            PressureScheme{.method = LinearMethod::Multigrid, .reduction = Precision::Double, .multigrid = MultigridScheme{.levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .reduction = Precision::Double}},
-            PressureScheme{.method = LinearMethod::MGPCG, .reduction = Precision::Double, .multigrid = MultigridScheme{.levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .reduction = Precision::Double}},
-        };
-    };
+    using MacEuler = Step<MacState<Faces>, Integration::Euler, Pressure>;
+    using Steps    = std::tuple<MacEuler>;
 
     template <typename Advance>
     struct Velocity;
@@ -61,7 +52,7 @@ namespace pyro::compiled {
 
     template <>
     struct Fields<MacEuler> {
-        using Types = std::tuple<FieldSlots<Cell, false>>;
+        using Storage = std::variant<FieldState<FieldSlots<Cell, false>>>;
     };
 
     template <typename Advance, typename Slots>

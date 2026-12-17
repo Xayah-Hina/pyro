@@ -124,8 +124,7 @@ namespace pyro {
                     else init.region = detail::AnalyticRegion::at(g, 0.);
                 }
                 if (value) std::memcpy(&init.value, value->data(), sizeof(init.value));
-            } else if constexpr (std::same_as<Data, float>) init.value.x = data;
-            else samples = &data;
+            } else samples = &data;
 
             cuda::buffer<float, cuda::mr::device_accessible> buffer(stream, pool.as_ref());
             if (samples) {

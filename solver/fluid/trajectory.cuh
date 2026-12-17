@@ -12,7 +12,6 @@
 
 namespace pyro {
     enum struct TraceDirection : unsigned char { Forward, Backward };
-
     enum struct TraceEvent : unsigned char { Interior, WallContact, Inflow, Outflow };
 
     struct TraceResult {

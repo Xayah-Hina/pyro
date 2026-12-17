@@ -13,7 +13,7 @@ import app.solver;
 export namespace pyro::app {
     struct Hud {
         struct Layout {
-            unsigned margin, gap, width, height, title_width, title_height, stride, rows, simulation, transfer;
+            unsigned margin, gap, width, height, title_width, title_height, stride, rows, simulation;
         };
 
         vk::raii::QueryPool queries;
@@ -25,11 +25,7 @@ export namespace pyro::app {
               device(device),
               title(title),
               grid_size(std::format("{}x{}x{} {}", simulation.domain.resolution[0], simulation.domain.resolution[1], simulation.domain.resolution[2], simulation.layout == VectorLayout::MAC ? "MAC" : "Cell")),
-              tick_ms(device.physical.getProperties().limits.timestampPeriod * 1.e-6),
-              sum(simulation.metrics.labels.size() + 2),
-              mean(sum.size()),
-              lines((sum.size() + 3) * stride) {
-            previous.resize(sum.size() - 1);
+              tick_ms(device.physical.getProperties().limits.timestampPeriod * 1.e-6) {
             constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
             constexpr vk::DescriptorSetLayoutBinding bindings[]{{0, vk::DescriptorType::eSampledImage, 1, stage}, {1, vk::DescriptorType::eStorageBuffer, 1, stage}, {2, vk::DescriptorType::eStorageImage, 1, stage}};
             layout = device.logical.createDescriptorSetLayout({.bindingCount = std::size(bindings), .pBindings = bindings});
@@ -50,11 +46,10 @@ export namespace pyro::app {
             device.logical.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet = *descriptors, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &output}, {});
         }
 
-        void presented(const Metrics& frame, float transfer_ms) {
-            pending = true;
-            std::ranges::copy(frame.ms, previous.begin());
-            previous.back() = transfer_ms;
-            presented_at    = std::chrono::steady_clock::now();
+        void presented(double simulation_ms, double transfer_ms) {
+            pending      = true;
+            previous     = {simulation_ms, transfer_ms};
+            presented_at = std::chrono::steady_clock::now();
         }
 
         void collect(bool restart) {
@@ -78,7 +73,7 @@ export namespace pyro::app {
             dirty   = true;
         }
 
-        void prepare(vk::CommandBuffer command, unsigned window_dpi, const Metrics& metrics, bool paused) {
+        void prepare(vk::CommandBuffer command, unsigned window_dpi, const Simulation& simulation, bool paused) {
             if (dpi != window_dpi) {
                 dpi = window_dpi;
                 build_atlas(command);
@@ -93,27 +88,18 @@ export namespace pyro::app {
                 width = std::max(width, static_cast<unsigned>(text.size()) * (row ? geometry.width : geometry.title_width));
                 std::ranges::copy(text, lines.data() + row++ * stride);
             };
-            const auto stage = [&](std::size_t index, std::string_view label) {
-                const auto unit = index == 0 || index >= mean.size() - 2 ? " ms" : "";
-                if (frame_ms) write(std::format("{:<16}{:>7.2f}{}", label, mean[index], unit));
-                else write(std::format("{:<16}{:>7}{}", label, "--", unit));
-            };
             if (paused) write("PAUSED");
             else if (frame_ms) write(std::format("{:.1f} FPS   {:.2f} ms", 1000. / frame_ms, frame_ms));
             else write("-- FPS   -- ms");
-            write(std::format("{}   Step {}   {:.3f} s", grid_size, metrics.step, metrics.time));
+            write(std::format("{}   Step {}   {:.3f} s", grid_size, simulation.step, simulation.time));
             if (!title.empty()) write(title);
             geometry.simulation = row;
-            for (std::size_t i = 0; i < metrics.labels.size(); ++i) {
-                const auto& label = metrics.labels[i];
-                if (i == 0) stage(i, label);
-                else stage(i, "  " + label.substr(0, 14));
+            for (std::size_t i = 0; i < labels.size(); ++i) {
+                if (frame_ms) write(std::format("{:<16}{:>7.2f} ms", labels[i], mean[i]));
+                else write(std::format("{:<16}{:>7} ms", labels[i], "--"));
             }
-            geometry.transfer = row;
-            stage(mean.size() - 2, "Transfer");
-            stage(mean.size() - 1, "Rendering");
             geometry.rows = row;
-            extent        = {width, geometry.title_height + (row - 1) * geometry.height + 2 * geometry.gap};
+            extent        = {width, geometry.title_height + (row - 1) * geometry.height + geometry.gap};
             std::memcpy(mapped, lines.data(), lines.size());
         }
 
@@ -126,6 +112,7 @@ export namespace pyro::app {
 
     private:
         static constexpr unsigned stride = 40;
+        static constexpr std::array labels{"Simulation", "Transfer", "Rendering"};
 
         Device& device;
         const std::string& title;
@@ -142,10 +129,10 @@ export namespace pyro::app {
         std::byte* mapped{};
         unsigned dpi{};
         bool pending{}, dirty = true;
-        std::vector<float> previous;
+        std::array<double, 2> previous{};
         std::chrono::steady_clock::time_point start{}, presented_at{};
-        std::vector<double> sum, mean;
-        std::vector<char> lines;
+        std::array<double, labels.size()> sum{}, mean{};
+        std::array<char, (labels.size() + 3) * stride> lines{};
         unsigned samples{};
         double frame_ms{};
 

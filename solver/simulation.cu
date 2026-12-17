@@ -10,17 +10,17 @@
 #include "specializations.cuh"
 #include "step.cuh"
 #include "time_step.cuh"
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <limits>
-#include <memory>
+#include <optional>
+#include <type_traits>
 #include <variant>
 
 namespace pyro {
     namespace {
         float3 vector3(std::array<float, 3> v) { return {v[0], v[1], v[2]}; }
-
-        auto six_faces(const auto& face) { return BoundaryValues<decltype(face(0))>{face(0), face(1), face(2), face(3), face(4), face(5)}; }
 
         template <typename Spec, std::size_t n>
         void select(const std::array<Spec, n>& specs, const auto& value, const auto& bind, const std::string& name) {
@@ -31,9 +31,14 @@ namespace pyro {
         template <typename F>
         constexpr Precision precision = sizeof(typename F::Format::Element) == sizeof(typename F::Value) ? Precision::Single : Precision::Half;
 
-        template <typename Choices>
-        bool match_type(const auto& bind) {
-            return [&]<std::size_t... i>(std::index_sequence<i...>) { return (bind.template operator()<std::tuple_element_t<i, Choices>>() || ...); }(std::make_index_sequence<std::tuple_size_v<Choices>>{});
+        template <template <typename...> typename List, typename... Choices>
+        bool match(std::type_identity<List<Choices...>>, const auto& bind) {
+            return (bind.template operator()<Choices>() || ...);
+        }
+
+        template <typename Grid, int levels, IntergridMethod transfer, RelaxationMethod smoother, typename Beta, typename T, ColorMapping mapping>
+        constexpr MultigridScheme hierarchy(std::type_identity<Multigrid<Grid, levels, transfer, smoother, Beta, T, mapping>>) {
+            return {levels, transfer, smoother, std::same_as<T, double> ? Precision::Double : Precision::Single};
         }
 
         template <const auto& schemes>
@@ -47,180 +52,161 @@ namespace pyro {
                         static_assert(d.splitting.has_value());
                         using Op = Diffusion<d.method, std::conditional_t<d.implicit->reduction == Precision::Double, double, float>, d.implicit->solver>;
                         bind.template operator()<Op, i>(FixedBudget{cfg.iterations, cfg.restart});
-                    } else bind.template operator()<Diffusion<DiffusionMethod::Explicit, void>, i>(nullptr);
+                    } else bind.template operator()<Diffusion<DiffusionMethod::Explicit, void>, i>(FixedBudget{});
                 },
                 name);
         }
-
-        template <typename Slots>
-        struct FieldState {
-            typename Slots::Field storage[2];
-            Slots fields;
-            AdvectionValues<typename Slots::Field::Value> exterior{};
-            std::optional<Dissipation> decay;
-            std::array<std::optional<Texture>, 2> textures;
-
-            FieldState(bool multi, cuda::stream_ref stream, cuda::device_memory_pool& pool)
-                : storage{{stream, pool}, {stream, pool}},
-                  fields(storage, multi, stream, pool) {}
-        };
-
-        struct Timeline {
-            const AdaptiveStep* limits;
-            const Track<float>& step_size;
-            double time{};
-            float dt{};
-            std::vector<std::function<void(double)>> starts, stages, ends;
-            std::vector<std::function<void(double, double)>> intervals;
-            std::vector<std::function<float()>> split_rates, stage_rates;
-            std::function<float(StepLimits, double)> adaptive;
-
-            explicit Timeline(const TimeConfig& config)
-                : limits(std::get_if<AdaptiveStep>(&config.step)),
-                  step_size(limits ? limits->max_dt : std::get<Track<float>>(config.step)) {}
-
-            void animate(Phase phase, auto action, const auto&... inputs) {
-                action(0.);
-                if ((!inputs.keys.empty() || ...)) (phase == Phase::Stage ? stages : ends).emplace_back(std::move(action));
-            }
-
-            void begin(double remaining) {
-                for (const auto& update : starts) update(time);
-                dt = step_size.at(time);
-                if (limits) {
-                    StepLimits rates{dt, limits->displacement, limits->outflow};
-                    for (const auto& rate : split_rates) rates.split_rate = std::max(rates.split_rate, rate());
-                    for (const auto& rate : stage_rates) rates.stage_rate = std::max(rates.stage_rate, rate());
-                    dt = adaptive(rates, remaining);
-                } else dt = StepLimits::fixed(dt, remaining);
-                for (const auto& update : intervals) update(time, time + dt);
-                for (const auto& update : ends) update(time + dt);
-            }
-        };
-
-        struct SimulationProfile {
-            Timing<StepPhase> timing;
-            std::array<unsigned, unsigned(StepPhase::Count)> rows{};
-
-            SimulationProfile(cuda::stream_ref stream, auto& step, const SimulationConfig& cfg, Metrics& metrics)
-                : timing(stream, 1 + 3 * int(cfg.fields.size()) + 10 * Stage::count(cfg.time.integration)) {
-                auto& labels   = metrics.labels;
-                const auto add = [&](const std::string& name, auto... phases) {
-                    ((rows[unsigned(phases)] = unsigned(labels.size())), ...);
-                    labels.push_back(name);
-                };
-                add("Simulation", StepPhase::Total);
-                add("Velocity", StepPhase::Predict);
-                const auto bound = step.bind_timing(timing);
-                if (bound[unsigned(StepPhase::Forces)] || bound[unsigned(StepPhase::FinalForces)]) add("Forces", StepPhase::Forces, StepPhase::FinalForces);
-                if (bound[unsigned(StepPhase::Viscosity)]) add("Viscosity", StepPhase::Viscosity);
-                add("Pressure", StepPhase::Solve);
-                add("Projection", StepPhase::Faces, StepPhase::Rhs, StepPhase::Correct);
-                if (bound[unsigned(StepPhase::Coupled)]) add("Coupled", StepPhase::Coupled);
-                if (bound[unsigned(StepPhase::DiffusePost)]) add("Diffusion", StepPhase::DiffusePre, StepPhase::DiffusePost);
-                rows[unsigned(StepPhase::Map)] = unsigned(labels.size());
-                for (unsigned i = 0; i < bound[unsigned(StepPhase::Map)]; ++i) labels.push_back("Map " + std::to_string(i));
-                rows[unsigned(StepPhase::Field)] = unsigned(labels.size());
-                for (const auto& f : cfg.fields) {
-                    const auto* flux = std::get_if<FluxConfig>(&f.transport);
-                    if (!flux || !flux->coupled) labels.push_back(f.name);
-                }
-                if (bound[unsigned(StepPhase::Updates)]) add("Sources", StepPhase::Updates);
-                metrics.ms.resize(labels.size());
-            }
-
-            void collect(Metrics& metrics) {
-                timing.collect(false);
-                std::fill(metrics.ms.begin(), metrics.ms.end(), 0.f);
-                for (const auto& row : timing.records) metrics.ms[rows[unsigned(row.label)] + row.index] += row.ms;
-            }
-        };
 
         template <typename Advance>
         struct SimulationState {
             static constexpr bool multi = Advance::multi;
             static constexpr bool mac   = Advance::mac;
             using Cell                  = Field<typename Advance::Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
-            using Cells                 = std::conditional_t<mac, VectorField<typename Advance::Domain, FP32, VectorLayout::Cell, Storage::Linear, NoGhost>, typename Advance::Velocity>;
-
-            template <typename... Slots>
-            static auto field_types(std::tuple<Slots...>*) -> std::variant<FieldState<Slots>...>;
+            using DriveField            = std::conditional_t<mac, VectorField<typename Advance::Domain, FP32, VectorLayout::Cell, Storage::Linear, NoGhost>, typename Advance::Velocity>;
 
             const SimulationConfig& config;
             cuda::device_memory_pool pool{cuda::device_ref{0}};
             cuda::stream stream{cuda::device_ref{0}};
             typename Advance::StateType state{stream, pool};
-            std::deque<decltype(field_types(static_cast<typename compiled::Fields<Advance>::Types*>(nullptr)))> fields;
-            std::optional<Cell> expansion, inverse;
-            std::optional<typename Advance::Faces> coefficients;
-            std::optional<Confinement<VorticityStorage::Cached>> confinement;
-            std::vector<std::unique_ptr<void, void (*)(void*)>> resources;
+            std::deque<typename compiled::Fields<Advance>::Storage> fields;
+            std::optional<Cell> expansion;
+            std::optional<VectorField<typename Advance::Domain, FP32, VectorLayout::MAC, Storage::Linear, NoGhost>> coefficients;
+            std::deque<DriveField> drive_fields;
             Initialization<Cell> initialization{config.geometry, stream, pool};
-            std::optional<SimulationProfile> profile;
-            Timeline timeline{config.time};
-            BoundaryValues<float> values{};
-            AdvectionValues<float3> exterior{};
+            std::variant<std::monostate, TimeStep<typename Advance::Faces, false>, TimeStep<typename Advance::Faces, true>> clock;
+            const AdaptiveStep* limits                                                             = std::get_if<AdaptiveStep>(&config.time.step);
+            const bool animated_boundary                                                           = std::any_of(config.domain.boundaries.begin(), config.domain.boundaries.end(), [](const auto& face) { return !face.value.keys.empty(); });
+            BoundaryValues<float> initial_boundary                                                 = boundary(0.);
             decltype(cuda::make_pinned_buffer<ExecutionStatus>(stream, 1, cuda::no_init)) readback = cuda::make_pinned_buffer<ExecutionStatus>(stream, 1, cuda::no_init);
             Advance step;
-            Simulation simulation{stream.get(), {}, config.domain.geometry, config.velocity.layout, config.time.stop};
+            Simulation simulation{stream.get(), {}, config.domain.geometry, config.velocity.layout, config.time.stop, state.current};
 
-            template <typename T, typename... Args>
-            T& hold(Args&&... args) {
-                std::unique_ptr<void, void (*)(void*)> item(new T(std::forward<Args>(args)...), [](void* p) { delete static_cast<T*>(p); });
-                return *static_cast<T*>(resources.emplace_back(std::move(item)).get());
+            SimulationState(const SimulationConfig& cfg, const cudaUUID_t& uuid, const FlowConditions& flow)
+                : config(cfg),
+                  step(state, flow, cfg.velocity.prediction, stream, pool) {
+                *readback.data() = {};
+                std::memcpy(simulation.uuid.data(), uuid.bytes, simulation.uuid.size());
+                if constexpr (mac) initialization.apply(state.face[0], cfg.velocity.initial);
+                else initialization.apply(state.cell[0], cfg.velocity.initial);
+
+                create_fields();
+                configure_velocity();
+                configure_pressure();
+                for (unsigned id = 0; id < fields.size(); ++id) std::visit([&](auto& field) { configure_field(id, field); }, fields[id]);
+                configure_forces();
+                if (limits) {
+                    if constexpr (compiled::Velocity<Advance>::momentum.empty()) clock.template emplace<1>(stream, pool);
+                    else if constexpr (compiled::Velocity<Advance>::characteristic.empty()) clock.template emplace<2>(stream, pool);
+                    else if (std::holds_alternative<MomentumConfig>(cfg.velocity.transport)) clock.template emplace<2>(stream, pool);
+                    else clock.template emplace<1>(stream, pool);
+                }
+                step.prepare();
+                if (const auto* rate = std::get_if<float>(&cfg.pressure.expansion)) start(*rate);
+                else if (const auto* samples = std::get_if<std::vector<float>>(&cfg.pressure.expansion)) {
+                    initialization.apply(expansion.emplace(stream, pool), *samples);
+                    start(expansion->read_view());
+                } else start(nullptr);
+                simulation.check = [this] {
+                    stream.sync();
+                    readback.data()->raise();
+                };
             }
 
-            void bind_pressure() {
-                const auto& cfg = config.pressure;
-                const auto& bc  = step.pressure.projection.boundary.pressure;
-                select(
-                    compiled::Pressure<typename Advance::PressureType::Operator>::solvers, cfg.scheme,
-                    [&]<std::size_t i> {
-                        static constexpr auto p = compiled::Pressure<typename Advance::PressureType::Operator>::solvers[i];
-                        using Real              = std::conditional_t<p.reduction == Precision::Double, double, float>;
-                        const auto budget       = [&] {
-                            if constexpr (Advance::fixed) return FixedBudget{cfg.iterations, cfg.restart};
+            template <typename Target>
+            void start(Target target) {
+                if (config.pressure.initial_projection) step.project_initial(*config.pressure.initial_projection, initial_boundary, target);
+                else if constexpr (mac) step.pressure.projection.boundary.prepare_faces(state.face[0].write_view(), initial_boundary, stream);
+                else step.pressure.projection.template reconstruct_faces<detail::Defect::Reconstruct>(state.cell[0].read_view(), state.face[0].write_view(), initial_boundary, stream, nullptr);
+                simulation.advance = [this, target](Duration duration) { advance(duration, target); };
+            }
+
+            template <typename Target>
+            void advance(Duration duration, Target target) {
+                const auto* steps    = std::get_if<unsigned>(&duration);
+                const unsigned count = steps ? *steps : std::numeric_limits<unsigned>::max();
+                const double end     = steps ? std::numeric_limits<double>::infinity() : std::get<double>(duration);
+                for (unsigned i = 0; i < count && simulation.time < end; ++i) {
+                    if (config.velocity.viscosity) step.velocity.viscosity = config.velocity.viscosity->coefficient.at(simulation.time);
+                    const double remaining    = end - simulation.time;
+                    const float dt            = time_step(remaining);
+                    const bool last           = !steps && dt == static_cast<float>(remaining);
+                    const auto values         = [this](double t) { return animated_boundary ? boundary(t) : initial_boundary; };
+                    constexpr auto submission = Advance::fixed ? Submission::Async : Submission::Checked;
+                    step.template advance<submission>(StepTime{simulation.time, dt}, values, target);
+                    simulation.time = last ? end : simulation.time + dt;
+                }
+                step.execution.copy_status_async(*readback.data());
+                simulation.step = step.execution.submitted;
+            }
+
+            float time_step(double remaining) {
+                if (!limits) return StepLimits::fixed(std::get<Track<float>>(config.time.step).at(simulation.time), remaining);
+                StepLimits rates{limits->max_dt.at(simulation.time), limits->displacement, limits->outflow};
+                (step.velocity.split ? rates.split_rate : rates.stage_rate) = step.velocity.explicit_rate();
+                for (const auto& entry : step.fields.entries) {
+                    if (!entry.explicit_rate) continue;
+                    auto& rate = entry.split ? rates.split_rate : rates.stage_rate;
+                    rate       = std::max(rate, entry.explicit_rate(simulation.time));
+                }
+                const auto faces = state.face[state.current].read_view();
+                if (clock.index() == 2) return std::get<2>(clock).adaptive(faces, rates, remaining);
+                return std::get<1>(clock).adaptive(faces, rates, remaining);
+            }
+
+            BoundaryValues<float> boundary(double at) const {
+                return BoundaryValues<float>::generate([&](int i) { return config.domain.boundaries[i].value.at(at); });
+            }
+
+            void configure_pressure() {
+                auto& pressure   = step.pressure;
+                const auto& cfg  = config.pressure;
+                const auto& bc   = pressure.projection.boundary.pressure;
+                const bool found = match(std::type_identity<typename Advance::PressureType::Choices>{}, [&]<typename Method> {
+                    using Real        = decltype(typename Method::Report{}.true_rms);
+                    using System      = typename Method::Problem;
+                    constexpr bool mg = Method::algorithm == LinearMethod::Multigrid || Method::algorithm == LinearMethod::MGPCG;
+                    if (cfg.scheme.method != Method::algorithm || cfg.scheme.reduction != (std::same_as<Real, double> ? Precision::Double : Precision::Single)) return false;
+                    if constexpr (mg) {
+                        if (cfg.scheme.multigrid != hierarchy(std::type_identity<System>{})) return false;
+                    } else if (cfg.scheme.multigrid) return false;
+                    const auto budget = [&] {
+                        if constexpr (Advance::fixed) return FixedBudget{cfg.iterations, cfg.restart};
+                        else {
+                            const auto& t = *cfg.tolerance;
+                            return Tolerance<Real>{Real(t.absolute), Real(t.relative), cfg.iterations, t.interval, cfg.restart};
+                        }
+                    }();
+                    if constexpr (mg) {
+                        constexpr auto h = hierarchy(std::type_identity<System>{});
+                        typename System::Smoothing smoothing{cfg.sweeps, cfg.coarse_steps, h.smoother == RelaxationMethod::RedBlackGaussSeidel ? 1.f : cfg.omega};
+                        if constexpr (std::same_as<typename Advance::PressureType::Operator::Beta, float>) pressure.configure(Method{System(bc, std::get<float>(cfg.coefficient), smoothing), budget}, cfg.guess);
+                        else pressure.configure(Method{System(bc, smoothing), budget}, cfg.guess);
+                    } else {
+                        const auto matrix = [&] {
+                            if constexpr (std::same_as<typename System::Beta, float>) return System(bc, std::get<float>(cfg.coefficient));
+                            else if constexpr (System::constant_coefficient) return System(bc);
                             else {
-                                const auto& t = *cfg.tolerance;
-                                return Tolerance<Real>{Real(t.absolute), Real(t.relative), cfg.iterations, t.interval, cfg.restart};
+                                auto& beta       = coefficients.emplace(stream, pool);
+                                const auto& data = std::get<FaceCoefficients>(cfg.coefficient);
+                                initialization.apply(beta.x, data[0]);
+                                initialization.apply(beta.y, data[1]);
+                                initialization.apply(beta.z, data[2]);
+                                return System(bc, beta.read_view());
                             }
                         }();
-                        using Solver = Krylov<typename Advance::Domain, Real, 256, 4096, Location::Cell>;
-                        if constexpr (p.multigrid.has_value()) {
-                            static constexpr auto h = *p.multigrid;
-                            using MG                = Multigrid<typename Advance::Domain, h.levels, h.interpolation, h.smoother, std::conditional_t<std::same_as<typename Advance::PressureType::Operator::Beta, float>, float, void>, std::conditional_t<h.reduction == Precision::Double, double, float>, ColorMapping::CompactX>;
-                            typename MG::Smoothing smoothing{cfg.sweeps, cfg.coarse_steps, h.smoother == RelaxationMethod::RedBlackGaussSeidel ? 1.f : cfg.omega};
-                            auto& mg = [&]() -> MG& {
-                                if constexpr (std::same_as<typename Advance::PressureType::Operator::Beta, float>) return hold<MG>(bc, std::get<float>(cfg.coefficient), smoothing);
-                                else return hold<MG>(bc, smoothing);
-                            }();
-                            if constexpr (p.method == LinearMethod::MGPCG) step.template bind_krylov<p.method, Solver, MultigridProjection::Fused>(mg, budget, nullptr, cfg.guess, cfg.initial_projection);
-                            else step.bind_multigrid(mg, budget, cfg.guess, cfg.initial_projection);
-                        } else {
-                            const auto matrix = [&] {
-                                if constexpr (std::same_as<typename Advance::PressureType::Operator::Beta, float>) return typename Advance::PressureType::Operator(bc, std::get<float>(cfg.coefficient));
-                                else if constexpr (Advance::PressureType::Operator::constant_coefficient) return typename Advance::PressureType::Operator(bc);
-                                else {
-                                    auto& beta       = coefficients.emplace(stream, pool);
-                                    const auto& data = std::get<FaceCoefficients>(cfg.coefficient);
-                                    initialization.apply(beta.x, data[0]);
-                                    initialization.apply(beta.y, data[1]);
-                                    initialization.apply(beta.z, data[2]);
-                                    return typename Advance::PressureType::Operator(bc, beta.read_view());
-                                }
-                            }();
-                            if constexpr (p.method == LinearMethod::CachedDiagonalPCG) {
-                                inverse.emplace(stream, pool);
-                                matrix.inverse_diagonal(inverse->write_view(), stream);
-                                step.template bind_krylov<p.method, Solver>(matrix, budget, inverse->read_view(), cfg.guess, cfg.initial_projection);
-                            } else step.template bind_krylov<p.method, Solver>(matrix, budget, nullptr, cfg.guess, cfg.initial_projection);
-                        }
-                    },
-                    "pressure solver");
-                if (cfg.initial_projection.value_or(cfg.guess) == InitialGuess::Existing) initialization.apply(step.pressure.phi, cfg.potential);
+                        pressure.configure(Method{matrix, budget}, cfg.guess);
+                    }
+                    return true;
+                });
+                if (!found) throw std::runtime_error("No compiled pressure solver");
+                if (cfg.initial_projection.value_or(cfg.guess) == InitialGuess::Existing) initialization.apply(pressure.phi, cfg.potential);
             }
 
-            void bind_velocity(const FlowConditions& conditions) {
+            void configure_velocity() {
+                auto& velocity            = step.velocity;
+                velocity.exterior.current = velocity.sample(config.domain, 0.);
+                velocity.exterior.next    = velocity.exterior.current;
+                if (std::any_of(config.domain.boundaries.begin(), config.domain.boundaries.end(), [](const auto& face) { return !face.velocity.keys.empty(); })) velocity.animated_exterior = &config.domain;
                 const auto& v          = config.velocity;
                 const bool independent = v.prediction == Prediction::Independent;
                 if (const auto* characteristic = std::get_if<CharacteristicConfig>(&v.transport)) {
@@ -230,9 +216,9 @@ namespace pyro {
                             static constexpr auto t = compiled::Velocity<Advance>::characteristic[i];
                             static_assert(!t.texture);
                             static constexpr bool reuse = t.method == AdvectionMethod::BFECC && std::same_as<typename Advance::Faces::Format, FP32>;
-                            step.template bind_velocity<Advection<t.method, t.filter, t.limiter, 2>, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, reuse>(exterior);
+                            velocity.template use_advection<Advection<t.method, t.filter, t.limiter, 2>, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, reuse>();
                             if constexpr (!mac)
-                                if (independent) step.template bind_face_prediction<Advection<t.method, t.filter, t.limiter, 2>, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, reuse>(exterior);
+                                if (independent) velocity.template use_face_advection<Advection<t.method, t.filter, t.limiter, 2>, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, reuse>();
                         },
                         "velocity transport");
                 } else {
@@ -241,108 +227,65 @@ namespace pyro {
                         [&]<std::size_t i> {
                             static constexpr auto t = compiled::Velocity<Advance>::momentum[i];
                             using Op                = Momentum<t.reconstruction, t.form, t.slope, FluxStorage::Recomputed>;
-                            step.template bind_momentum<Op>(exterior.current, nullptr, nullptr);
+                            velocity.template use_momentum<Op>();
                         },
                         "momentum transport");
                 }
                 if (!v.viscosity) return;
+
                 const auto& visc = *v.viscosity;
                 select_diffusion<compiled::Velocity<Advance>::viscosity>(
                     visc,
                     [&]<typename Op, std::size_t i>(auto budget) {
-                        static constexpr auto d = compiled::Velocity<Advance>::viscosity[i];
-                        auto& op                = hold<Viscosity<Op>>(visc.coefficient.at(0), conditions, values, values);
-                        if (!visc.coefficient.keys.empty())
-                            timeline.starts.emplace_back([&op, &visc](double time) {
-                                const float value = visc.coefficient.at(time);
-                                for (auto& component : op.components) component.coefficient = value;
-                            });
-                        if (step.boundary_at) timeline.intervals.emplace_back([this, &op, conditions](double start, double end) { op = Viscosity<Op>(op.components[0].coefficient, conditions, boundary(start), boundary(end)); });
-                        if constexpr (!d.splitting) step.add_stage_viscosity(op);
-                        else step.bind_viscosity(op, *d.splitting, budget);
-                        if constexpr (!Op::implicit)
-                            if (timeline.limits)
-                                (!d.splitting ? timeline.stage_rates : timeline.split_rates).emplace_back([&op, independent] {
-                                    const auto rate = [&]<typename V>() {
-                                        if constexpr (V::is_packed) return std::max({op.components[0].template explicit_rate<typename V::Packed>(), op.components[1].template explicit_rate<typename V::Packed>(), op.components[2].template explicit_rate<typename V::Packed>()});
-                                        else return std::max({op.components[0].template explicit_rate<typename V::X>(), op.components[1].template explicit_rate<typename V::Y>(), op.components[2].template explicit_rate<typename V::Z>()});
-                                    };
-                                    if (!mac && independent) return std::max(rate.template operator()<typename Advance::Velocity>(), rate.template operator()<typename Advance::Faces>());
-                                    else return rate.template operator()<typename Advance::Velocity>();
-                                });
+                        constexpr auto d = compiled::Velocity<Advance>::viscosity[i];
+                        velocity.template use_viscosity<Op>(visc.coefficient.at(0.), d.splitting, budget);
                     },
                     "viscosity");
             }
 
-            void bind_forces() {
-                const auto bind = [&](Phase phase, auto&... terms) {
-                    if (phase == Phase::Stage) step.add_force(terms...);
-                    else step.add_final_force(terms...);
-                };
-                Confinement<VorticityStorage::Cached>* curl = nullptr;
-                if (config.confinement) {
-                    const auto& c = *config.confinement;
-                    curl          = &confinement.emplace(c.strength.at(0), c.epsilon, c.length);
-                    timeline.animate(c.phase, [curl, &c](double t) { curl->strength = c.strength.at(t); }, c.strength);
-                }
+            void configure_forces() {
+                auto& forces = step.forces;
+                if (config.confinement) forces.use_confinement(*config.confinement);
+                const bool together = config.confinement && config.buoyancy && config.confinement->phase == config.buoyancy->phase;
                 if (config.buoyancy) {
                     const auto& b = *config.buoyancy;
                     select(
                         compiled::Velocity<Advance>::buoyancy, b.spec,
                         [&]<std::size_t i> {
-                            static constexpr auto spec = compiled::Velocity<Advance>::buoyancy[i];
-                            auto& lift                 = hold<Buoyancy<spec.mode, spec.direction>>();
-                            timeline.animate(
-                                b.phase,
-                                [&lift, &b](double t) {
-                                    lift.heat_lift    = b.heat_lift.at(t);
-                                    lift.smoke_weight = b.smoke_weight.at(t);
-                                    if constexpr (compiled::Velocity<Advance>::buoyancy[i].direction == ForceDirection::Vector) lift.up = vector3(b.up.at(t));
-                                },
-                                b.heat_lift, b.smoke_weight, b.up);
-                            const auto attach = [&]<typename... Slots>(FieldState<Slots>&... input) {
-                                if constexpr (((Slots::Field::location == Location::Cell && field_channels<typename Slots::Field> == 1) && ...)) {
-                                    auto term   = lift.bind(input.fields...);
-                                    auto& force = hold<decltype(term)>(std::move(term));
-                                    if (curl && config.confinement->phase == b.phase) {
-                                        bind(b.phase, force, *curl);
-                                        curl = nullptr;
-                                    } else bind(b.phase, force);
-                                } else throw std::runtime_error("Buoyancy requires cell scalars");
+                            constexpr auto spec = compiled::Velocity<Advance>::buoyancy[i];
+                            const auto attach   = [&]<typename... Slots>(FieldState<Slots>&... input) {
+                                if constexpr (((Slots::Field::location == Location::Cell && field_channels<typename Slots::Field> == 1) && ...)) forces.template add_buoyancy<spec.mode, spec.direction>(b, together, input.fields...);
+                                else throw std::runtime_error("Buoyancy requires cell scalars");
                             };
                             if constexpr (spec.mode == BuoyancyMode::Combined) std::visit(attach, fields[b.smoke], fields[b.temperature]);
                             else std::visit(attach, fields[spec.mode == BuoyancyMode::Smoke ? b.smoke : b.temperature]);
                         },
                         "buoyancy");
                 }
-                if (curl) bind(config.confinement->phase, *curl);
+                if (config.confinement && !together) forces.add(config.confinement->phase, *forces.confinement);
                 for (const auto& drive : config.drives) {
                     const auto& g = config.geometry[drive.geometry];
                     select(
                         compiled::Velocity<Advance>::drives, compiled::Drive{g.shape, g.falloff, drive.mode, drive.samples.has_value()},
                         [&]<std::size_t i> {
-                            static constexpr auto spec = compiled::Velocity<Advance>::drives[i];
-                            auto mask                  = initialization.template region<spec.shape, spec.falloff>(drive.geometry, 0.);
-                            std::conditional_t<spec.discrete, typename Cells::ReadView, float3> input{};
+                            constexpr auto spec = compiled::Velocity<Advance>::drives[i];
+                            auto mask           = initialization.template region<spec.shape, spec.falloff>(drive.geometry, 0.);
+                            std::conditional_t<spec.discrete, typename DriveField::ReadView, float3> input{};
                             if constexpr (spec.discrete) {
-                                auto& data = hold<Cells>(stream, pool);
+                                auto& data = drive_fields.emplace_back(stream, pool);
                                 initialization.apply(data, *drive.samples);
                                 input = data.read_view();
-                            }
-                            auto& term = hold<VelocitySource<spec.mode, decltype(input), decltype(mask)>>(input, mask, drive.rate.at(0));
-                            timeline.animate(
-                                drive.phase,
-                                [this, &term, &drive](double t) {
-                                    constexpr auto s = compiled::Velocity<Advance>::drives[i];
-                                    if constexpr (!s.discrete) term.value = vector3(drive.value.at(t));
-                                    if constexpr (s.shape != Shape::Mask) term.mask = initialization.template region<s.shape, s.falloff>(drive.geometry, t);
-                                    term.rate = drive.rate.at(t);
-                                },
-                                drive.value, drive.rate, g.center, g.radii, g.width);
-                            if (drive.phase == Phase::Final) step.add_final_force(term);
-                            else if constexpr (spec.mode == VelocityMode::Target) step.add_relaxation(term);
-                            else if constexpr (spec.mode == VelocityMode::Acceleration) step.add_force(term);
-                            else throw std::runtime_error("Set velocity requires final phase");
+                            } else input = vector3(drive.value.at(0.));
+                            if (drive.phase != Phase::Final && spec.mode == VelocityMode::Set) throw std::runtime_error("Set velocity requires final phase");
+                            const bool animated = !drive.value.keys.empty() || !drive.rate.keys.empty() || !g.center.keys.empty() || !g.radii.keys.empty() || !g.width.keys.empty();
+                            VelocitySource<spec.mode, decltype(input), decltype(mask)> term{input, mask, drive.rate.at(0.)};
+                            forces.template add_drive<spec.mode>(drive.phase, term, [&init = initialization, &drive, animated](auto& term, double t) {
+                                if (!animated) return;
+                                constexpr auto s = compiled::Velocity<Advance>::drives[i];
+                                if constexpr (!s.discrete) term.value = vector3(drive.value.at(t));
+                                if constexpr (s.shape != Shape::Mask) term.mask = init.template region<s.shape, s.falloff>(drive.geometry, t);
+                                term.rate = drive.rate.at(t);
+                            });
                         },
                         "velocity drive");
                 }
@@ -352,7 +295,8 @@ namespace pyro {
                 for (const auto& cfg : config.fields) {
                     const auto* trace = std::get_if<CharacteristicConfig>(&cfg.transport);
                     const auto* flux  = std::get_if<FluxConfig>(&cfg.transport);
-                    const bool found  = match_type<typename compiled::Fields<Advance>::Types>([&]<typename Slots> {
+                    const bool found  = match(std::type_identity<typename compiled::Fields<Advance>::Storage>{}, [&]<typename Candidate> {
+                        using Slots = typename Candidate::SlotsType;
                         if (cfg.site != Slots::Field::location || cfg.storage != Slots::Field::layout || cfg.precision != precision<typename Slots::Field> || cfg.channels != field_channels<typename Slots::Field>) return false;
                         if ((flux && flux->coupled) != Slots::stage_coupled) return false;
                         const auto supports = [](const auto& methods, const auto& value) { return std::find(methods.begin(), methods.end(), value) != methods.end(); };
@@ -387,7 +331,7 @@ namespace pyro {
             }
 
             template <std::size_t i, typename Slots>
-            void bind_characteristic(FieldState<Slots>& field) {
+            void configure_advection(auto& entry, FieldState<Slots>& field) {
                 auto& slots                 = field.fields;
                 static constexpr auto t     = compiled::Transport<Advance, Slots>::characteristic[i];
                 using Op                    = Advection<t.method, t.filter, t.limiter, 2>;
@@ -397,212 +341,112 @@ namespace pyro {
                     const auto first  = field.textures[0].emplace((slots.half ? *slots.half : slots[0]).storage.array, desc).texture;
                     const auto second = slots.half ? first : field.textures[1].emplace(slots[1].storage.array, desc).texture;
                     const std::array textures{first, second};
-                    step.template add_field<Op, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, t.carrier, reuse>(slots, field.exterior, textures);
-                } else step.template add_field<Op, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, t.carrier, reuse>(slots, field.exterior);
+                    step.fields.template use_advection<Op, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, t.carrier, reuse>(entry, slots, field.exterior, textures);
+                } else step.fields.template use_advection<Op, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, t.carrier, reuse>(entry, slots, field.exterior);
             }
 
             template <typename Slots>
-            void bind_field(unsigned id, FieldState<Slots>& field) {
+            void configure_field(unsigned id, FieldState<Slots>& field) {
                 const auto& cfg = config.fields[id];
                 auto& slots     = field.fields;
                 auto& output    = simulation.fields.emplace_back();
-                output.name     = cfg.name;
-                output.read     = [this, &slots] {
-                    const auto read = slots[state.current].read_view();
-                    FieldView view{.lower = Slots::Field::GhostLayers::lower, .site = Slots::Field::location, .precision = precision<typename Slots::Field>, .storage = Slots::Field::layout, .channels = field_channels<typename Slots::Field>};
+                FieldView view{.lower = Slots::Field::GhostLayers::lower, .site = Slots::Field::location, .precision = precision<typename Slots::Field>, .storage = Slots::Field::layout, .channels = field_channels<typename Slots::Field>};
+                if constexpr (Slots::Field::layout != Storage::Array) {
+                    view.row_stride   = Slots::Field::Memory::stride_y;
+                    view.slice_stride = Slots::Field::Memory::stride_z;
+                }
+                for (int i = 0; i < 2; ++i) {
+                    const auto read = slots[i].read_view();
                     if constexpr (Slots::Field::layout == Storage::Array) view.surface = read.memory.surface;
-                    else {
-                        view.data         = read.memory.data;
-                        view.row_stride   = Slots::Field::Memory::stride_y;
-                        view.slice_stride = Slots::Field::Memory::stride_z;
-                    }
-                    return view;
-                };
-                const auto sample = [&cfg](double time) {
-                    return six_faces([&](int i) -> typename Slots::Field::Value {
-                        const auto q = cfg.exterior[i].at(time);
-                        if constexpr (field_channels<typename Slots::Field> == 1) return q[0];
-                        else if constexpr (field_channels<typename Slots::Field> == 2) return {q[0], q[1]};
-                        else return {q[0], q[1], q[2], q[3]};
-                    });
-                };
-                const auto update = [sample, &field](double start, double end) { field.exterior = {sample(start), sample(end)}; };
-                update(0., 0.);
-                if (std::any_of(cfg.exterior.begin(), cfg.exterior.end(), [](const auto& e) { return !e.keys.empty(); })) {
-                    if constexpr (Slots::stage_coupled) timeline.stages.emplace_back([sample, &field](double time) { field.exterior.current = sample(time); });
-                    else timeline.intervals.emplace_back(update);
+                    else view.data = read.memory.data;
+                    output[i] = view;
                 }
-                Dissipation* decay = nullptr;
-                if (cfg.half_life) {
-                    if (!Slots::stage_coupled && cfg.decay_phase == Phase::Stage) throw std::runtime_error("Stage dissipation requires coupled flux");
-                    decay = &field.decay.emplace();
-                    timeline.animate(cfg.decay_phase, [decay, &cfg](double t) { *decay = Dissipation::half_life(cfg.half_life->at(t)); }, *cfg.half_life);
-                }
-                if (const auto* flux = std::get_if<FluxConfig>(&cfg.transport)) {
+
+                auto& entry = step.fields.add(field, cfg);
+                if (cfg.diffusion) configure_diffusion(entry, field, *cfg.diffusion);
+                if (const auto* trace = std::get_if<CharacteristicConfig>(&cfg.transport)) {
+                    select(compiled::Transport<Advance, Slots>::characteristic, *trace, [&]<std::size_t i> { configure_advection<i>(entry, field); }, cfg.name + " transport");
+                } else {
                     select(
-                        compiled::Transport<Advance, Slots>::flux, *flux,
+                        compiled::Transport<Advance, Slots>::flux, std::get<FluxConfig>(cfg.transport),
                         [&]<std::size_t i> {
-                            static constexpr auto t = compiled::Transport<Advance, Slots>::flux[i];
-                            using Op                = Flux<t.scheme.reconstruction, t.scheme.slope, FluxStorage::Recomputed, t.limit, t.scheme.form>;
+                            constexpr auto t = compiled::Transport<Advance, Slots>::flux[i];
+                            using Op         = Flux<t.scheme.reconstruction, t.scheme.slope, FluxStorage::Recomputed, t.limit, t.scheme.form>;
                             if constexpr (Slots::stage_coupled) {
-                                if (decay && cfg.decay_phase == Phase::Stage) {
-                                    step.template add_coupled<Op>(slots, field.exterior.current, nullptr, *decay);
-                                    decay = nullptr;
-                                } else step.template add_coupled<Op>(slots, field.exterior.current, nullptr);
-                            } else step.template add_flux<Op, t.integration, t.carrier>(slots, field.exterior, nullptr);
+                                if (field.decay && cfg.decay_phase == Phase::Stage) step.fields.template use_coupled<Op>(entry, slots, field.exterior.current, *field.decay);
+                                else step.fields.template use_coupled<Op>(entry, slots, field.exterior.current);
+                            } else step.fields.template use_flux<Op, t.integration, t.carrier>(entry, slots, field.exterior);
                         },
                         cfg.name + " flux");
                 }
-                if (cfg.diffusion) {
-                    const auto& diff = *cfg.diffusion;
-                    select_diffusion<compiled::Transport<Advance, Slots>::diffusion>(
-                        diff,
-                        [&]<typename Op, std::size_t i>(auto budget) {
-                            static constexpr auto d = compiled::Transport<Advance, Slots>::diffusion[i];
-                            auto& op                = hold<Op>();
-                            op.boundary.conditions  = six_faces([&](int i) { return FaceCondition{diff.condition[i], diff.a[i], diff.b[i]}; });
-                            auto update             = [&op, &diff](double start, double end) {
-                                op.boundary.start = six_faces([&](int i) { return diff.values[i].at(start); });
-                                op.boundary.end   = six_faces([&](int i) { return diff.values[i].at(end); });
-                            };
-                            update(0., 0.);
-                            if (std::any_of(diff.values.begin(), diff.values.end(), [](const auto& value) { return !value.keys.empty(); })) timeline.intervals.emplace_back(update);
-                            op.coefficient = diff.coefficient.at(0.);
-                            if (!diff.coefficient.keys.empty()) timeline.starts.emplace_back([&op, &diff](double time) { op.coefficient = diff.coefficient.at(time); });
-                            if constexpr (!d.splitting) step.add_stage_source(slots, op);
-                            else step.template add_diffusion<*d.splitting>(id, slots, op, budget, nullptr);
-                            if constexpr (!Op::implicit)
-                                if (timeline.limits) (!d.splitting ? timeline.stage_rates : timeline.split_rates).emplace_back([&op] { return op.template explicit_rate<typename Slots::Field>(); });
-                        },
-                        cfg.name + " diffusion");
-                }
-                if (const auto* trace = std::get_if<CharacteristicConfig>(&cfg.transport)) select(compiled::Transport<Advance, Slots>::characteristic, *trace, [&]<std::size_t i> { bind_characteristic<i>(field); }, cfg.name + " transport");
-                const auto count = std::count_if(config.emitters.begin(), config.emitters.end(), [id](const auto& input) { return input.field == id && input.phase == Phase::After; });
-                if constexpr (Slots::Field::location == Location::Cell && field_channels<typename Slots::Field> == 1) {
-                    if (decay && count != 1 && config.time.decay_first) step.add_update(slots, *decay);
-                    for (const auto& source : config.emitters) {
-                        if (source.field != id) continue;
-                        const auto& g = config.geometry[source.geometry];
-                        select(
-                            compiled::Transport<Advance, Slots>::sources, compiled::Source{g.shape, g.falloff, source.mode},
-                            [&]<std::size_t i> {
-                                static constexpr auto spec = compiled::Transport<Advance, Slots>::sources[i];
-                                auto mask                  = initialization.template region<spec.shape, spec.falloff>(source.geometry, 0.);
-                                auto& term                 = hold<ScalarSource<spec.mode, decltype(mask), float>>(mask, source.value.at(0), source.rate.at(0));
-                                timeline.animate(
-                                    source.phase,
-                                    [this, &term, &source](double time) {
-                                        constexpr auto s = compiled::Transport<Advance, Slots>::sources[i];
-                                        if constexpr (s.shape != Shape::Mask) term.mask = initialization.template region<s.shape, s.falloff>(source.geometry, time);
-                                        term.value = source.value.at(time);
-                                        term.rate  = source.rate.at(time);
-                                    },
-                                    source.value, source.rate, g.center, g.radii, g.width);
-                                if (source.phase == Phase::Stage) {
-                                    if constexpr (Slots::stage_coupled && (spec.mode == SourceMode::Add || spec.mode == SourceMode::Relax || spec.mode == SourceMode::Multiply)) step.add_stage_source(slots, term);
-                                    else throw std::runtime_error("Stage source requires coupled flux and a rate");
-                                } else if (decay && count == 1) {
-                                    if (config.time.decay_first) step.add_update(slots, *decay, term);
-                                    else step.add_update(slots, term, *decay);
-                                } else step.add_update(slots, term);
-                            },
-                            cfg.name + " source");
-                    }
-                    if (decay && count != 1 && !config.time.decay_first) step.add_update(slots, *decay);
-                } else if (decay || std::any_of(config.emitters.begin(), config.emitters.end(), [id](const auto& input) { return input.field == id; })) throw std::runtime_error("Updates require cell scalars");
+                if constexpr (Slots::Field::location == Location::Cell && field_channels<typename Slots::Field> == 1) configure_sources(entry, field, cfg);
+                else if (cfg.half_life || std::any_of(config.emitters.begin(), config.emitters.end(), [id](const auto& e) { return e.field == id; })) throw std::runtime_error("Updates require cell scalars");
             }
 
-            BoundaryValues<float> boundary(double at) const {
-                return six_faces([&](int i) { return config.domain.boundaries[i].value.at(at); });
-            }
-
-            template <typename Target>
-            void start(Target target) {
-                if (config.pressure.initial_projection) step.project_initial(values, target);
-                else if constexpr (!mac) step.pressure.projection.template reconstruct_faces<detail::Defect::Reconstruct>(state.cell[0].read_view(), state.face[0].write_view(), values, stream, nullptr);
-                else step.pressure.projection.boundary.prepare_faces(state.face[0].write_view(), values, stream);
-                simulation.advance = [this, target](Duration duration) {
-                    const auto* steps    = std::get_if<unsigned>(&duration);
-                    const unsigned count = steps ? *steps : std::numeric_limits<unsigned>::max();
-                    const double end     = steps ? std::numeric_limits<double>::infinity() : std::get<double>(duration);
-                    if (profile) profile->timing.reset();
-                    const int total = profile ? profile->timing.begin(StepPhase::Total, 0) : -1;
-                    for (unsigned i = 0; i < count; ++i) {
-                        const double remaining = end - timeline.time;
-                        if (remaining <= 0.) break;
-                        timeline.begin(remaining);
-                        if constexpr (Advance::fixed) step.advance_async(timeline.dt, values, target);
-                        else step.advance_checked(timeline.dt, values, target);
-                        timeline.time += timeline.dt;
-                    }
-                    if (profile) profile->timing.end(total);
-                    step.copy_status_async(*readback.data());
-                    simulation.metrics.step = step.submitted;
-                    simulation.metrics.time = timeline.time;
-                };
-            }
-
-            SimulationState(const SimulationConfig& cfg, const cudaUUID_t& uuid, const FlowConditions& conditions, bool timed)
-                : config(cfg),
-                  step(state, conditions, cfg.velocity.prediction, stream, pool) {
-                std::memcpy(simulation.uuid.data(), uuid.bytes, simulation.uuid.size());
-
-                if constexpr (mac) initialization.apply(state.face[state.current], config.velocity.initial);
-                else initialization.apply(state.cell[0], config.velocity.initial);
-                create_fields();
-
-                values         = boundary(0.);
-                const auto& bc = config.domain.boundaries;
-                if (std::any_of(bc.begin(), bc.end(), [](const auto& f) { return !f.value.keys.empty(); })) step.boundary_at = [this](float fraction) { return boundary(timeline.time + fraction * timeline.dt); };
-                const auto sample = [&bc](double t) { return six_faces([&](int i) { return vector3(bc[i].velocity.at(t)); }); };
-                exterior          = {sample(0.), sample(0.)};
-                if (std::any_of(bc.begin(), bc.end(), [](const auto& f) { return !f.velocity.keys.empty(); })) {
-                    if (std::holds_alternative<MomentumConfig>(config.velocity.transport)) timeline.stages.emplace_back([this, sample](double t) { exterior.current = sample(t); });
-                    else timeline.intervals.emplace_back([this, sample](double a, double b) { exterior = {sample(a), sample(b)}; });
-                }
-                bind_velocity(conditions);
-                bind_pressure();
-
-                for (unsigned i = 0; i < fields.size(); ++i) std::visit([&](auto& field) { bind_field(i, field); }, fields[i]);
-                bind_forces();
-                if (!timeline.stages.empty())
-                    step.on_stage = [this](Stage stage) {
-                        for (const auto& update : timeline.stages) update(timeline.time + stage.input * timeline.dt);
-                    };
-                if (timeline.limits) {
-                    const auto bind_clock = [&]<bool dual>() {
-                        auto& clock       = hold<TimeStep<typename Advance::Faces, dual>>(stream, pool);
-                        timeline.adaptive = [this, &clock](StepLimits limits, double remaining) { return clock.adaptive(state.face[state.current].read_view(), limits, remaining); };
-                    };
-                    if constexpr (compiled::Velocity<Advance>::momentum.empty()) bind_clock.template operator()<false>();
-                    else if constexpr (compiled::Velocity<Advance>::characteristic.empty()) bind_clock.template operator()<true>();
-                    else if (std::holds_alternative<MomentumConfig>(config.velocity.transport)) bind_clock.template operator()<true>();
-                    else bind_clock.template operator()<false>();
-                }
-                step.prepare();
-                std::visit(
-                    [this](const auto& data) {
-                        if constexpr (std::same_as<std::remove_cvref_t<decltype(data)>, std::monostate>) start(nullptr);
-                        else {
-                            expansion.emplace(stream, pool);
-                            initialization.apply(*expansion, data);
-                            start(expansion->read_view());
-                        }
+            template <typename Slots>
+            void configure_diffusion(auto& entry, FieldState<Slots>& field, const DiffusionConfig& cfg) {
+                select_diffusion<compiled::Transport<Advance, Slots>::diffusion>(
+                    cfg,
+                    [&]<typename Op, std::size_t i>(auto budget) {
+                        constexpr auto d      = compiled::Transport<Advance, Slots>::diffusion[i];
+                        const auto values     = [&cfg](double t) { return BoundaryValues<float>::generate([&](int i) { return cfg.values[i].at(t); }); };
+                        const auto initial    = values(0.);
+                        const auto conditions = BoundaryConditions::generate([&](int i) { return FaceCondition{cfg.condition[i], cfg.a[i], cfg.b[i]}; });
+                        const bool animated   = std::any_of(cfg.values.begin(), cfg.values.end(), [](const auto& v) { return !v.keys.empty(); });
+                        const auto source     = [&cfg, initial, conditions, values, animated](StepTime time) { return Op{cfg.coefficient.at(time.start), {conditions, animated ? values(time.start) : initial, animated ? values(time.at(1.f)) : initial}}; };
+                        if constexpr (!d.splitting) step.fields.add_stage_source(entry, field.fields, [source](StepTime time, float) { return source(time); });
+                        else step.fields.template use_diffusion<*d.splitting>(entry, field.fields, source, budget);
+                        if constexpr (!Op::implicit)
+                            if (limits) entry.explicit_rate = [source](double t) { return source({t, 0.f}).template explicit_rate<typename Slots::Field>(); };
                     },
-                    config.pressure.expansion);
-                simulation.check = [this] {
-                    stream.sync();
-                    readback.data()->raise();
-                };
-                if (timed) {
-                    profile.emplace(stream, step, config, simulation.metrics);
-                    simulation.collect = [this] { profile->collect(simulation.metrics); };
+                    "field diffusion");
+            }
+
+            template <typename Slots>
+            void configure_sources(auto& entry, FieldState<Slots>& field, const FieldConfig& cfg) {
+                if (!Slots::stage_coupled && cfg.half_life && cfg.decay_phase == Phase::Stage) throw std::runtime_error("Stage dissipation requires coupled flux");
+                const auto count       = std::count_if(config.emitters.begin(), config.emitters.end(), [&](const auto& e) { return e.field == entry.id && e.phase == Phase::After; });
+                const bool decay_after = field.decay && cfg.decay_phase != Phase::Stage;
+                const auto decay       = [&field](StepTime) { return *field.decay; };
+                if (decay_after && count != 1 && config.time.decay_first) step.fields.add_update(entry, field.fields, decay);
+                for (const auto& source : config.emitters) {
+                    if (source.field != entry.id) continue;
+                    const auto& g = config.geometry[source.geometry];
+                    select(
+                        compiled::Transport<Advance, Slots>::sources, compiled::Source{g.shape, g.falloff, source.mode},
+                        [&]<std::size_t i> {
+                            constexpr auto spec = compiled::Transport<Advance, Slots>::sources[i];
+                            auto mask           = initialization.template region<spec.shape, spec.falloff>(source.geometry, 0.);
+                            const ScalarSource<spec.mode, decltype(mask), float> initial{mask, source.value.at(0.), source.rate.at(0.)};
+                            const bool animated = !source.value.keys.empty() || !source.rate.keys.empty() || !g.center.keys.empty() || !g.radii.keys.empty() || !g.width.keys.empty();
+                            const auto term     = [&init = initialization, &source, initial, animated](double t) {
+                                if (!animated) return initial;
+                                constexpr auto s = compiled::Transport<Advance, Slots>::sources[i];
+                                auto value       = initial;
+                                if constexpr (s.shape != Shape::Mask) value.mask = init.template region<s.shape, s.falloff>(source.geometry, t);
+                                value.value = source.value.at(t);
+                                value.rate  = source.rate.at(t);
+                                return value;
+                            };
+                            if (source.phase == Phase::Stage) {
+                                if constexpr (Slots::stage_coupled && (spec.mode == SourceMode::Add || spec.mode == SourceMode::Relax || spec.mode == SourceMode::Multiply)) step.fields.add_stage_source(entry, field.fields, [term](StepTime time, float input) { return term(time.at(input)); });
+                                else throw std::runtime_error("Stage source requires coupled flux and a rate");
+                                return;
+                            }
+                            const auto emit = [term](StepTime time) { return term(time.at(1.f)); };
+                            if (decay_after && count == 1) {
+                                if (config.time.decay_first) step.fields.add_update(entry, field.fields, decay, emit);
+                                else step.fields.add_update(entry, field.fields, emit, decay);
+                            } else step.fields.add_update(entry, field.fields, emit);
+                        },
+                        cfg.name + " source");
                 }
+                if (decay_after && count != 1 && !config.time.decay_first) step.fields.add_update(entry, field.fields, decay);
             }
         };
     }
 
-    void Simulation::run(const SimulationConfig& config, bool profile, const std::function<void(Simulation&)>& execute) {
+    void Simulation::run(const SimulationConfig& config, const std::function<void(Simulation&)>& execute) {
         const auto device = cudaSetDevice(0);
         if (device != cudaSuccess) throw std::runtime_error(cudaGetErrorString(device));
         cudaDeviceProp gpu{};
@@ -624,14 +468,14 @@ namespace pyro {
             if (Advance::fixed == pressure.tolerance.has_value()) return false;
             if (std::holds_alternative<float>(pressure.coefficient) != std::same_as<typename Advance::PressureType::Operator::Beta, float>) return false;
             if (std::holds_alternative<FaceCoefficients>(pressure.coefficient) == Advance::PressureType::Operator::constant_coefficient) return false;
-            const auto conditions = six_faces([&](int i) {
+            const auto conditions = FlowConditions::generate([&](int i) {
                 const auto& f = domain.boundaries[i];
                 return FlowFace{f.kind, f.a, f.b};
             });
-            SimulationState<Advance> state(config, gpu.uuid, conditions, profile);
+            SimulationState<Advance> state(config, gpu.uuid, conditions);
             execute(state.simulation);
             return true;
         };
-        if (!match_type<compiled::Steps>(launch)) throw std::runtime_error("No compiled step for this domain, velocity, integration and pressure operator");
+        if (!match(std::type_identity<compiled::Steps>{}, launch)) throw std::runtime_error("No compiled step for this domain, velocity, integration and pressure operator");
     }
 }

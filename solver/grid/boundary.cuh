@@ -44,6 +44,8 @@ namespace pyro {
     struct BoundaryValues {
         T x_low{}, x_high{}, y_low{}, y_high{}, z_low{}, z_high{};
 
+        static BoundaryValues generate(const auto& face) { return {face(0), face(1), face(2), face(3), face(4), face(5)}; }
+
         __host__ __device__ constexpr T at(Axis axis, Side side) const {
             if (axis == Axis::X) return side == Side::Low ? x_low : x_high;
             if (axis == Axis::Y) return side == Side::Low ? y_low : y_high;

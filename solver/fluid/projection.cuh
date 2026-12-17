@@ -28,7 +28,7 @@ namespace pyro {
         concept ProjectionOperator = std::same_as<typename Op::Domain, Domain> && (!Op::has_mass_term);
 
         template <typename View, typename Domain>
-        concept ProjectionTarget = std::is_null_pointer_v<View> || PoissonCell<View, Domain, false>;
+        concept ProjectionTarget = std::is_null_pointer_v<View> || std::same_as<View, float> || PoissonCell<View, Domain, false>;
 
         template <typename Cells, typename Faces>
         struct FaceHistory {
@@ -87,7 +87,8 @@ namespace pyro {
             const int3 index = Block3D<32, 4, 2>::index();
             if (!Block3D<32, 4, 2>::contains(index, Op::Domain::resolution)) return;
             float value = -DifferentialOperators<2>::divergence(faces, index);
-            if constexpr (!std::is_null_pointer_v<Target>) value += target.load(index);
+            if constexpr (std::same_as<Target, float>) value += target;
+            else if constexpr (!std::is_null_pointer_v<Target>) value += target.load(index);
             value += op.rhs_shift(index, pressure);
             rhs.store(index, value);
         }
@@ -129,18 +130,59 @@ namespace pyro {
         }
     }
 
-    template <typename Op, typename Launch>
-    struct PressureSolve {
-        const Op op;
-        cuda::stream_ref stream;
-        Launch launch;
+    template <LinearMethod method, typename Solver, typename System, typename Budget, MultigridProjection... mode>
+    struct KrylovIteration {
+        static constexpr auto algorithm = method;
+        static constexpr bool fixed     = std::same_as<Budget, FixedBudget>;
+        using Problem                   = System;
+        using Report                    = typename Solver::Report;
+        using Work                      = typename Solver::template WorkspaceFor<method, System>;
 
-        template <typename Rhs, typename FieldType, typename Correct>
-        auto execute(Rhs rhs, FieldType& phi, const Correct& correct) const {
-            const auto result = launch(op, rhs, phi, stream);
-            if constexpr (std::is_pointer_v<decltype(result)>) correct(&result->status);
-            else if (!solve_failed(result.status)) correct(nullptr);
-            return result;
+        System system;
+        Budget budget;
+        std::conditional_t<method == LinearMethod::CachedDiagonalPCG, typename Solver::Vector::ReadView, std::nullptr_t> inverse{};
+
+        const auto& matrix() const {
+            if constexpr (method == LinearMethod::MGPCG) return system.op;
+            else return system;
+        }
+
+        template <InitialGuess guess, typename Rhs, typename Field, typename Output>
+        auto solve(Rhs rhs, Field& phi, Work work, Output output, cuda::stream_ref stream) const {
+            if constexpr (fixed) {
+                Solver::template solve_fixed<method, guess, mode...>(system, rhs, phi, work, budget, output, stream, inverse);
+                return output;
+            } else if constexpr (std::is_null_pointer_v<Output>) return Solver::template solve_until<method, guess, mode...>(system, rhs, phi, work, budget, stream, inverse);
+            else {
+                Solver::template solve_until<method, guess, mode...>(system, rhs, phi, work, budget, *output, stream, inverse);
+                return *output;
+            }
+        }
+    };
+
+    template <typename MG, typename Budget>
+    struct MultigridIteration {
+        static constexpr auto algorithm = LinearMethod::Multigrid;
+        static constexpr bool fixed     = std::same_as<Budget, FixedBudget>;
+        using Problem                   = MG;
+        using Report                    = typename MG::Report;
+        using Work                      = typename MG::Workspace;
+
+        MG system;
+        Budget budget;
+
+        const auto& matrix() const { return system.op; }
+
+        template <InitialGuess guess, typename Rhs, typename Field, typename Output>
+        auto solve(Rhs rhs, Field& phi, Work work, Output output, cuda::stream_ref stream) const {
+            if constexpr (fixed) {
+                system.template solve_fixed<guess>(rhs, phi, work, budget, output, stream);
+                return output;
+            } else if constexpr (std::is_null_pointer_v<Output>) return system.template solve_until<guess>(rhs, phi, work, budget, stream);
+            else {
+                system.template solve_until<guess>(rhs, phi, work, budget, *output, stream);
+                return *output;
+            }
         }
     };
 
@@ -167,42 +209,6 @@ namespace pyro {
         constexpr explicit Projection(const FlowConditions& conditions)
             : boundary(conditions) {}
 
-        template <LinearMethod method, InitialGuess guess, typename Solver, MultigridProjection... projection, typename System, typename Budget, typename Output, typename Inverse>
-            requires std::same_as<typename System::Domain, Domain> && (std::same_as<Output, typename Solver::Report*> || (!std::same_as<Budget, FixedBudget> && std::is_null_pointer_v<Output>) ) && (method == LinearMethod::CachedDiagonalPCG ? detail::PoissonCell<Inverse, Domain, false> : std::is_null_pointer_v<Inverse>)
-        static auto bind_krylov(const System& system, typename Solver::template WorkspaceFor<method, System> work, Budget budget, cuda::stream_ref stream, Output output, Inverse inverse) {
-            const auto& op = [&]() -> const auto& {
-                if constexpr (method == LinearMethod::MGPCG) return system.op;
-                else return system;
-            }();
-            return PressureSolve{op, stream, [=, &system](const auto& matrix, auto rhs, auto& phi, cuda::stream_ref queue) {
-                                     const auto& problem = [&]() -> const auto& {
-                                         if constexpr (method == LinearMethod::MGPCG) return system;
-                                         else return matrix;
-                                     }();
-                                     if constexpr (std::same_as<Budget, FixedBudget>) {
-                                         Solver::template solve_fixed<method, guess, projection...>(problem, rhs, phi, work, budget, output, queue, inverse);
-                                         return output;
-                                     } else if constexpr (std::is_pointer_v<Output>) {
-                                         Solver::template solve_until<method, guess, projection...>(problem, rhs, phi, work, budget, *output, queue, inverse);
-                                         return *output;
-                                     } else return Solver::template solve_until<method, guess, projection...>(problem, rhs, phi, work, budget, queue, inverse);
-                                 }};
-        }
-
-        template <InitialGuess guess, typename MG, typename Budget, typename Output>
-            requires std::same_as<typename MG::Domain, Domain> && ((std::same_as<Budget, FixedBudget> && std::same_as<Output, typename MG::Report*>) || (!std::same_as<Budget, FixedBudget> && (std::is_null_pointer_v<Output> || std::same_as<Output, typename MG::Report*>) ))
-        static auto bind_multigrid(const MG& mg, typename MG::Workspace work, Budget budget, cuda::stream_ref stream, Output output) {
-            return PressureSolve{mg.op, stream, [=, &mg](const auto&, auto rhs, auto& phi, cuda::stream_ref queue) {
-                                     if constexpr (std::same_as<Budget, FixedBudget>) {
-                                         mg.template solve_fixed<guess>(rhs, phi, work, budget, output, queue);
-                                         return output;
-                                     } else if constexpr (std::is_pointer_v<Output>) {
-                                         mg.template solve_until<guess>(rhs, phi, work, budget, *output, queue);
-                                         return *output;
-                                     } else return mg.template solve_until<guess>(rhs, phi, work, budget, queue);
-                                 }};
-        }
-
         template <detail::Defect mode, detail::ProjectionView<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename History>
         void reconstruct_faces(Cells cells, Faces faces, const BoundaryValues<float>& values, cuda::stream_ref stream, History history) const {
             detail::reconstruct_faces<mode><<<blocks, threads, 0, stream.get()>>>(cells, faces, boundary.fixed, boundary.velocity_values(values), history);
@@ -223,19 +229,22 @@ namespace pyro {
             detail::correct_velocity<<<blocks, threads, 0, stream.get()>>>(op, cells, faces, phi, boundary.pressure_values(values), status);
         }
 
-        template <detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Potential, detail::ProjectionOperator<Domain> Op, typename Launch, detail::ProjectionTarget<Domain> Target>
-        auto project_faces(Faces faces, Rhs& rhs, Potential& phi, const PressureSolve<Op, Launch>& solver, const BoundaryValues<float>& values, Target target) const {
-            boundary.prepare_faces(faces, values, solver.stream);
-            build_rhs(solver.op, faces, rhs.write_view(), values, solver.stream, target);
-            return solver.execute(rhs.read_view(), phi, [&](auto status) { correct_faces(solver.op, faces, phi.read_view(), values, solver.stream, status); });
-        }
-
-        template <FacePrediction prediction, detail::ProjectionVelocity<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Potential, detail::ProjectionOperator<Domain> Op, typename Launch, detail::ProjectionTarget<Domain> Target>
-        auto project_cells(Cells cells, Faces faces, Rhs& rhs, Potential& phi, const PressureSolve<Op, Launch>& solver, const BoundaryValues<float>& values, Target target) const {
-            if constexpr (prediction == FacePrediction::Provided) boundary.prepare_faces(faces, values, solver.stream);
-            else reconstruct_faces<detail::Defect::Reconstruct>(cells, faces, values, solver.stream, nullptr);
-            build_rhs(solver.op, faces, rhs.write_view(), values, solver.stream, target);
-            return solver.execute(rhs.read_view(), phi, [&](auto status) { correct_cells(solver.op, cells, faces, phi.read_view(), values, solver.stream, status); });
+        template <InitialGuess guess, FacePrediction prediction, typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Field, typename Iteration, typename Output, detail::ProjectionTarget<Domain> Target>
+        auto project(Cells cells, Faces faces, Rhs& rhs, Field& phi, const Iteration& solver, typename Iteration::Work work, Output output, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
+            if constexpr (prediction == FacePrediction::Provided) boundary.prepare_faces(faces, values, stream);
+            else reconstruct_faces<detail::Defect::Reconstruct>(cells, faces, values, stream, nullptr);
+            const auto& op = solver.matrix();
+            build_rhs(op, faces, rhs.write_view(), values, stream, target);
+            const auto report = solver.template solve<guess>(rhs.read_view(), phi, work, output, stream);
+            if constexpr (!Iteration::fixed)
+                if (solve_failed(report.status)) return report;
+            const auto status = [&] {
+                if constexpr (Iteration::fixed) return &report->status;
+                else return nullptr;
+            }();
+            if constexpr (std::is_null_pointer_v<Cells>) correct_faces(op, faces, phi.read_view(), values, stream, status);
+            else correct_cells(op, cells, faces, phi.read_view(), values, stream, status);
+            return report;
         }
 
     private:

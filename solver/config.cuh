@@ -20,6 +20,7 @@ namespace pyro {
             double time;
             T value;
         };
+
         T value{};
         std::vector<Key> keys;
 
@@ -134,7 +135,6 @@ namespace pyro {
         LinearMethod method;
         Precision reduction;
         std::optional<MultigridScheme> multigrid;
-        constexpr bool operator==(const PressureScheme&) const = default;
     };
 
     struct ToleranceConfig {

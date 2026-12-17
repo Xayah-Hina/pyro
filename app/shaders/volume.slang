@@ -65,10 +65,10 @@ static const float extinction = 105.0;
             const float3 uv = offset + float(i) * increment;
             const float rho = density.SampleLevel(linear_clamp, uv, 0);
             if (rho > 0.0) {
-                const float alpha = 1.0 - exp(-extinction * ds * rho);
-                const float shadow = transmission.SampleLevel(linear_clamp, uv, 0);
+                const float alpha   = 1.0 - exp(-extinction * ds * rho);
+                const float shadow  = transmission.SampleLevel(linear_clamp, uv, 0);
                 const float3 source = lerp(float3(0.09, 0.115, 0.155), float3(1.0), shadow);
-                const float weight = (1.0 - opacity) * alpha;
+                const float weight  = (1.0 - opacity) * alpha;
                 radiance += weight * source;
                 opacity += weight;
                 if (opacity > 0.999) break;

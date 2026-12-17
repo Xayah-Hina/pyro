@@ -1,9 +1,11 @@
 #ifndef PYRO_SOLVER_SIMULATION_CUH
 #define PYRO_SOLVER_SIMULATION_CUH
 #include "config.cuh"
+#include <array>
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <functional>
+#include <vector>
 
 namespace pyro {
     struct FieldView {
@@ -17,31 +19,20 @@ namespace pyro {
         int channels;
     };
 
-    struct SimulationField {
-        std::string name;
-        std::function<FieldView()> read;
-    };
-
-    struct Metrics {
-        std::vector<std::string> labels;
-        std::vector<float> ms;
-        std::uint64_t step{};
-        double time{};
-    };
-
     struct Simulation {
         cudaStream_t stream;
         std::array<unsigned char, 16> uuid;
         DomainGeometry domain;
         VectorLayout layout;
         Duration stop;
-        std::vector<SimulationField> fields;
-        Metrics metrics;
+        const int& current;
+        std::vector<std::array<FieldView, 2>> fields;
+        std::uint64_t step{};
+        double time{};
         std::function<void(Duration)> advance;
         std::function<void()> check;
-        std::function<void()> collect;
 
-        static void run(const SimulationConfig& config, bool profile, const std::function<void(Simulation&)>& execute);
+        static void run(const SimulationConfig& config, const std::function<void(Simulation&)>& execute);
     };
 }
 #endif

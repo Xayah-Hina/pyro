@@ -25,7 +25,8 @@ namespace pyro {
     template <typename T>
     struct SolveReport {
         SolveStatus status;
-        T rhs_mean, rhs_rms, initial_rms, true_rms, maximum_absolute;
+        int iterations;
+        T rhs_mean, rhs_rms, true_rms;
 
         __device__ void assess(T threshold, bool singular, bool tolerance, bool last) {
             if (!cuda::std::isfinite(true_rms) || !cuda::std::isfinite(rhs_rms)) status = SolveStatus::Breakdown;
