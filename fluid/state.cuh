@@ -14,7 +14,7 @@ namespace pyro {
 
     template <typename FieldType, bool staged>
     struct FieldSlots {
-        using Field = FieldType;
+        using Field                         = FieldType;
         static constexpr bool stage_coupled = staged;
 
         FieldType* slots;
@@ -49,10 +49,10 @@ namespace pyro {
     template <typename Faces>
         requires (Faces::vector_layout == VectorLayout::MAC)
     struct PrescribedState {
-        using Domain                     = typename Faces::Domain;
-        using Velocity                   = Faces;
-        using FaceVelocity               = Faces;
-        static constexpr auto periodic   = Faces::periodic;
+        using Domain       = typename Faces::Domain;
+        using Velocity     = Faces;
+        using FaceVelocity = Faces;
+
         static constexpr bool prescribed = true;
 
         Faces carrier;
@@ -65,10 +65,10 @@ namespace pyro {
     template <typename Faces>
         requires (Faces::vector_layout == VectorLayout::MAC)
     struct MacState {
-        using Domain                     = typename Faces::Domain;
-        using Velocity                   = Faces;
-        using FaceVelocity               = Faces;
-        static constexpr auto periodic   = Faces::periodic;
+        using Domain       = typename Faces::Domain;
+        using Velocity     = Faces;
+        using FaceVelocity = Faces;
+
         static constexpr bool prescribed = false;
 
         Faces face[2];
@@ -79,12 +79,12 @@ namespace pyro {
     };
 
     template <typename Cells, typename Faces>
-        requires (Cells::vector_layout == VectorLayout::Cell && Faces::vector_layout == VectorLayout::MAC) && std::same_as<typename Cells::Domain, typename Faces::Domain> && (Cells::periodic == Faces::periodic)
+        requires (Cells::vector_layout == VectorLayout::Cell && Faces::vector_layout == VectorLayout::MAC) && std::same_as<typename Cells::Domain, typename Faces::Domain>
     struct CellState {
-        using Domain                     = typename Cells::Domain;
-        using Velocity                   = Cells;
-        using FaceVelocity               = Faces;
-        static constexpr auto periodic   = Faces::periodic;
+        using Domain       = typename Cells::Domain;
+        using Velocity     = Cells;
+        using FaceVelocity = Faces;
+
         static constexpr bool prescribed = false;
 
         Cells cell[2];

@@ -34,11 +34,11 @@ namespace pyro {
         template <typename View>
         concept WritableField = FieldView<View, true>;
 
-        template <typename View, typename Domain, PeriodicAxes axes>
-        concept OnGrid = std::same_as<typename View::FieldType::Domain, Domain> && (View::FieldType::periodic == axes);
+        template <typename View, typename Domain>
+        concept OnGrid = std::same_as<typename View::FieldType::Domain, Domain>;
 
         template <typename A, typename B>
-        concept SameGrid = OnGrid<A, typename B::FieldType::Domain, B::FieldType::periodic>;
+        concept SameGrid = OnGrid<A, typename B::FieldType::Domain>;
     }
 
     template <int lower_x, int lower_y, int lower_z, int upper_x, int upper_y, int upper_z>
@@ -49,21 +49,20 @@ namespace pyro {
 
     using NoGhost = Ghost<0, 0, 0, 0, 0, 0>;
 
-    template <typename GridType, typename DataFormat, Location site, Storage kind, PeriodicAxes axes, typename Layers>
+    template <typename GridType, typename DataFormat, Location site, Storage kind, typename Layers>
     struct Field {
         using Domain      = GridType;
         using Format      = DataFormat;
         using Value       = typename Format::Value;
         using GhostLayers = Layers;
 
-        static constexpr bool is_packed        = false;
-        static constexpr Location location     = site;
-        static constexpr Storage layout        = kind;
-        static constexpr PeriodicAxes periodic = axes;
-        static constexpr IndexBox logical_box  = Domain::template index_box<site>(PeriodicAxes::None);
-        static constexpr IndexBox active_box   = Domain::template index_box<site>(axes);
-        static constexpr IndexBox storage_box  = active_box.expanded(Layers::lower, Layers::upper);
-        static constexpr int alignment         = kind == Storage::Aligned32 ? 32 : kind == Storage::Aligned128 ? 128 : 0;
+        static constexpr bool is_packed    = false;
+        static constexpr Location location = site;
+        static constexpr Storage layout    = kind;
+
+        static constexpr IndexBox active_box  = Domain::template index_box<site>();
+        static constexpr IndexBox storage_box = active_box.expanded(Layers::lower, Layers::upper);
+        static constexpr int alignment        = kind == Storage::Aligned32 ? 32 : kind == Storage::Aligned128 ? 128 : 0;
 
         using Memory = std::conditional_t<kind == Storage::Array, Array<Format>, Linear<Format, storage_box.extent.x, storage_box.extent.y, storage_box.extent.z, alignment, Layers::lower.x>>;
 
@@ -128,24 +127,12 @@ namespace pyro {
         }
 
         static constexpr int bit       = 1 << static_cast<int>(axis);
-        static constexpr bool periodic = (static_cast<int>(Lattice::periodic) & bit) != 0;
         static constexpr bool on_grid  = (static_cast<int>(Lattice::location) & bit) != 0;
         static constexpr int length    = component(Lattice::Domain::resolution);
         static constexpr float spacing = component(Lattice::Domain::spacing);
         static constexpr int count     = component(Lattice::active_box.extent);
         static constexpr int lower     = component(Lattice::GhostLayers::lower);
         static constexpr int upper     = component(Lattice::GhostLayers::upper);
-
-        __host__ __device__ static constexpr int wrap(int i) {
-            const int r = i % length;
-            return r < 0 ? r + length : r;
-        }
-
-        __host__ __device__ static float wrap(float coordinate) {
-            const float r       = fmodf(coordinate, static_cast<float>(length));
-            const float wrapped = r < 0.f ? r + length : r;
-            return wrapped == length ? 0.f : wrapped;
-        }
     };
 }
 #endif

@@ -1,8 +1,9 @@
 #ifndef PYRO_FLUID_DIAGNOSTICS_CUH
 #define PYRO_FLUID_DIAGNOSTICS_CUH
 #include "../core/reduction.cuh"
-#include "flux.cuh"
+#include "../grid/control_volume.cuh"
 #include "projection.cuh"
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cuda/buffer>
@@ -13,6 +14,7 @@
 #include <cuda/std/limits>
 #include <cuda/stream>
 #include <type_traits>
+#include <utility>
 
 namespace pyro {
     template <typename T>
@@ -86,10 +88,10 @@ namespace pyro {
 
     namespace detail {
         template <typename View, typename Domain>
-        concept DiagnosticScalar = FieldView<View, false> && std::same_as<typename View::FieldType::Domain, Domain> && std::same_as<typename View::FieldType::Value, float> && (View::Lattice::location == Location::Cell);
+        concept DiagnosticView = FieldView<View, false> && OnGrid<View, Domain>;
 
         template <typename View, typename Domain>
-        concept DiagnosticView = FieldView<View, false> && OnGrid<View, Domain, PeriodicAxes::XYZ>;
+        concept DiagnosticScalar = DiagnosticView<View, Domain> && std::same_as<typename View::FieldType::Value, float> && (View::Lattice::location == Location::Cell);
 
         template <typename View, typename Domain>
         concept DiagnosticVector = DiagnosticView<View, Domain> && std::same_as<typename View::FieldType::Value, float3>;
@@ -98,7 +100,7 @@ namespace pyro {
         concept DiagnosticFaces = DiagnosticVector<View, Domain> && (View::FieldType::vector_layout == VectorLayout::MAC);
 
         template <typename View, typename Domain>
-        concept DiagnosticTarget = std::is_null_pointer_v<View> || (DiagnosticView<View, Domain> && (View::FieldType::location == Location::Cell) && std::same_as<typename View::FieldType::Value, float>);
+        concept DiagnosticTarget = std::is_null_pointer_v<View> || DiagnosticScalar<View, Domain>;
 
         template <typename View, typename Reference, typename Domain>
         concept ReferenceField = DiagnosticView<Reference, Domain> && std::same_as<typename Reference::FieldType::Value, typename View::FieldType::Value> && same_site<typename View::FieldType, typename Reference::FieldType>;
@@ -113,7 +115,7 @@ namespace pyro {
     template <typename Domain, typename T, int threads, unsigned block_limit>
         requires (std::same_as<T, float> || std::same_as<T, double>)
     struct Diagnostics {
-        static constexpr unsigned count = Domain::template index_box<Location::Cell>(PeriodicAxes::None).size();
+        static constexpr unsigned count = Domain::template index_box<Location::Cell>().size();
 
         Diagnostics(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : stream(stream),
@@ -122,57 +124,57 @@ namespace pyro {
         }
 
         template <detail::DiagnosticScalar<Domain> Smoke, detail::DiagnosticScalar<Domain> Heat>
-            requires (Smoke::FieldType::periodic == Heat::FieldType::periodic)
         void smoke(Smoke field, Heat temperature, SmokeStatistics<T>* output) {
             Reduce::template apply<false>(SmokeReduction<Smoke, Heat>{field, temperature}, output, scratch.data(), stream, nullptr);
         }
 
         template <typename View>
-            requires detail::DiagnosticView<View, Domain> || detail::DiagnosticScalar<View, Domain>
+            requires detail::DiagnosticView<View, Domain>
         void statistics(View field, detail::ChannelResults<View, FieldStatistics<T>>* output) {
-            Reduce::template apply<false>(Statistics<View>{field}, output, scratch.data(), stream, nullptr);
+            FieldReduce<View>::template apply<false>(Statistics<View>{field}, output, scratch.data(), stream, nullptr);
         }
 
         template <typename View, typename Reference>
             requires detail::DiagnosticView<View, Domain> && (!requires { typename Reference::FieldType; } || detail::ReferenceField<View, Reference, Domain>)
         void error(View field, Reference reference, detail::ChannelResults<View, ErrorStatistics<T>>* output) {
-            Reduce::template apply<false>(Error<View, Reference>{field, reference}, output, scratch.data(), stream, nullptr);
+            FieldReduce<View>::template apply<false>(Error<View, Reference>{field, reference}, output, scratch.data(), stream, nullptr);
         }
 
         template <typename View>
             requires detail::DiagnosticVector<View, Domain>
         void energy(View velocity, EnergyStatistics<T>* output) {
-            Reduce::template apply<false>(Energy<View>{velocity}, output, scratch.data(), stream, nullptr);
+            FieldReduce<View>::template apply<false>(Energy<View>{velocity}, output, scratch.data(), stream, nullptr);
         }
 
-        template <int accuracy, typename View>
+        template <int accuracy, typename View, typename Rules, typename Values>
             requires (accuracy == 2 || accuracy == 4) && detail::DiagnosticVector<View, Domain>
-        void vorticity(View velocity, VorticityStatistics<T>* output) {
-            Reduce::template apply<false>(Vorticity<accuracy, View>{velocity}, output, scratch.data(), stream, nullptr);
+        void vorticity(View velocity, const Rules& rules, const Values& values, VorticityStatistics<T>* output) {
+            using Curl = typename Vorticity<accuracy, View, Rules, Values>::Curl;
+            FieldReduce<Curl>::template apply<false>(Vorticity<accuracy, View, Rules, Values>{velocity, rules, values}, output, scratch.data(), stream, nullptr);
         }
 
-        template <int order, typename Faces>
-            requires detail::DiagnosticFaces<Faces, Domain> || detail::PoissonFaces<Faces, Domain, Faces::FieldType::periodic>
+        template <typename Faces>
+            requires detail::DiagnosticFaces<Faces, Domain>
         void courant(Faces faces, float dt, CourantStatistics<T>* output) {
-            Reduce::template apply<false>(Courant<order, Faces>{faces, T(dt)}, output, scratch.data(), stream, nullptr);
+            Reduce::template apply<false>(Courant<Faces>{faces, T(dt)}, output, scratch.data(), stream, nullptr);
         }
 
-        template <int accuracy, typename Faces, typename Target>
-            requires ((accuracy == 2 || accuracy == 4) && detail::DiagnosticFaces<Faces, Domain> && detail::DiagnosticTarget<Target, Domain>) || (accuracy == 2 && detail::PoissonFaces<Faces, Domain, Faces::FieldType::periodic> && detail::ProjectionTarget<Target, Domain, Faces::FieldType::periodic>)
+        template <typename Faces, typename Target>
+            requires detail::DiagnosticFaces<Faces, Domain> && detail::DiagnosticTarget<Target, Domain>
         void divergence(Faces faces, DivergenceStatistics<T>* output, Target target) {
-            Reduce::template apply<false>(Divergence<accuracy, Faces, Target>{faces, target}, output, scratch.data(), stream, nullptr);
+            Reduce::template apply<false>(Divergence<Faces, Target>{faces, target}, output, scratch.data(), stream, nullptr);
         }
 
-        template <typename Op, detail::PoissonFaces<Domain, Op::periodic> Faces, detail::PoissonCell<Domain, Op::periodic, false> Rhs, detail::PoissonCell<Domain, Op::periodic, false> Read, detail::ProjectionTarget<Domain, Op::periodic> Target>
-            requires detail::ProjectionOperator<Op, Domain, Op::periodic>
+        template <typename Op, detail::PoissonFaces<Domain> Faces, detail::PoissonCell<Domain, false> Rhs, detail::PoissonCell<Domain, false> Read, detail::ProjectionTarget<Domain> Target>
+            requires detail::ProjectionOperator<Op, Domain>
         void projection(const Op& op, Faces faces, Rhs rhs, Read phi, ProjectionStatistics<T>* output, Target target) {
             Reduce::template apply<false>(ProjectionResidual<Op, Faces, Rhs, Read, Target>{op, {faces, target}, rhs, phi}, output, scratch.data(), stream, nullptr);
         }
 
-        template <int order, PeriodicAxes axes, detail::ProjectionOperator<Domain, axes> Op, detail::ProjectionView<Domain, axes, VectorLayout::Cell> Cells, detail::PoissonFaces<Domain, axes> Faces, detail::ProjectionTarget<Domain, axes> Target>
-            requires detail::ProjectionTransfer<order, axes> && std::same_as<Cells, typename Cells::FieldType::ReadView>
-        void cell_consistency(const Projection<Domain, axes>& project, const Op&, Cells cells, Faces faces, const BoundaryValues<float>& values, CellConsistency<T>* output, Target target) {
-            Reduce::template apply<false>(Consistency<Op::accuracy, order, Cells, Faces, Target>{{faces, target}, cells, project.boundary.fixed, project.boundary.velocity_values(values)}, output, scratch.data(), stream, nullptr);
+        template <detail::ProjectionView<Domain, VectorLayout::Cell> Cells, detail::PoissonFaces<Domain> Faces, detail::ProjectionTarget<Domain> Target>
+            requires std::same_as<Cells, typename Cells::FieldType::ReadView>
+        void cell_consistency(const Projection<Domain>& project, Cells cells, Faces faces, const BoundaryValues<float>& values, CellConsistency<T>* output, Target target) {
+            Reduce::template apply<false>(Consistency<Cells, Faces, Target>{{faces, target}, cells, project.boundary.fixed, project.boundary.velocity_values(values)}, output, scratch.data(), stream, nullptr);
         }
 
         template <typename Step>
@@ -189,21 +191,58 @@ namespace pyro {
             const int n      = step.state.current;
             const auto cells = step.state.cell[n].read_view();
             const auto faces = step.state.face[n].read_view();
-            if (step.pressure.expansion) cell_consistency<Step::PressureType::order>(step.pressure.projection, *step.pressure.op, cells, faces, step.pressure.values, output, *step.pressure.expansion);
-            else cell_consistency<Step::PressureType::order>(step.pressure.projection, *step.pressure.op, cells, faces, step.pressure.values, output, nullptr);
+            if (step.pressure.expansion) cell_consistency(step.pressure.projection, cells, faces, step.pressure.values, output, *step.pressure.expansion);
+            else cell_consistency(step.pressure.projection, cells, faces, step.pressure.values, output, nullptr);
         }
 
         static constexpr T volume = T(Domain::spacing.x) * T(Domain::spacing.y) * T(Domain::spacing.z);
         using Reduce              = TransformReduce<count, threads, block_limit>;
 
-        struct Moments {
-            T sum{}, absolute{}, squares{}, peak{};
+        template <typename View>
+        __host__ __device__ static constexpr unsigned samples(int c) {
+            if constexpr (!std::is_void_v<typename View::Lattice>) return View::Lattice::active_box.size();
+            else return c == 0 ? View::FieldType::X::active_box.size() : c == 1 ? View::FieldType::Y::active_box.size() : View::FieldType::Z::active_box.size();
+        }
 
-            __device__ void add(T value) {
+        template <typename View>
+        using FieldReduce = TransformReduce<std::max({samples<View>(0), samples<View>(1), samples<View>(2)}), threads, block_limit>;
+
+        template <typename View, typename Action>
+        __device__ static void visit(unsigned i, const Action& action) {
+            if constexpr (std::is_void_v<typename View::Lattice>) {
+                const auto plane = [&]<int c, typename Lattice>() {
+                    if (i >= Lattice::active_box.size()) return;
+                    const auto p = ControlVolume<Lattice>::index(i);
+                    action.template operator()<c, Lattice>(p, T(ControlVolume<Lattice>::weight(p)));
+                };
+                plane.template operator()<0, typename View::FieldType::X>();
+                plane.template operator()<1, typename View::FieldType::Y>();
+                plane.template operator()<2, typename View::FieldType::Z>();
+            } else {
+                using Lattice  = typename View::Lattice;
+                const auto p   = ControlVolume<Lattice>::index(i);
+                const T weight = ControlVolume<Lattice>::weight(p);
+                [&]<std::size_t... c>(std::index_sequence<c...>) { (action.template operator()<int(c), Lattice>(p, weight), ...); }(std::make_index_sequence<detail::channel_count<View>>{});
+            }
+        }
+
+        template <int c, typename View>
+        __device__ static T read(View field, int3 p) {
+            if constexpr (std::is_void_v<typename View::Lattice>) return FieldAxis<typename View::FieldType::X, Axis(c)>::component(field).load(p);
+            else return cuda::std::bit_cast<cuda::std::array<float, detail::channel_count<View>>>(field.load(p))[c];
+        }
+
+        struct Moments {
+            T sum{}, absolute{}, squares{}, peak{}, integral_absolute{}, integral_squares{};
+
+            __device__ void add(T value) { add(value, T(1)); }
+            __device__ void add(T value, T weight) {
                 const T magnitude = cuda::std::abs(value);
                 sum += value;
                 absolute += magnitude;
                 squares += value * value;
+                integral_absolute += weight * magnitude;
+                integral_squares += weight * value * value;
                 peak = cuda::std::fmax(peak, magnitude);
             }
 
@@ -211,10 +250,12 @@ namespace pyro {
                 sum += other.sum;
                 absolute += other.absolute;
                 squares += other.squares;
+                integral_absolute += other.integral_absolute;
+                integral_squares += other.integral_squares;
                 peak = cuda::std::fmax(peak, other.peak);
             }
 
-            __device__ Norms<T> norms(unsigned samples) const { return {sum / samples, absolute / samples, cuda::std::sqrt(squares / samples), volume * absolute, cuda::std::sqrt(volume * squares), peak}; }
+            __device__ Norms<T> norms(unsigned samples) const { return {sum / samples, absolute / samples, cuda::std::sqrt(squares / samples), volume * integral_absolute, cuda::std::sqrt(volume * integral_squares), peak}; }
         };
 
         template <typename Element, int size>
@@ -230,7 +271,7 @@ namespace pyro {
         struct Range {
             T low  = cuda::std::numeric_limits<T>::infinity();
             T high = -cuda::std::numeric_limits<T>::infinity();
-            T sum{}, absolute{}, squares{};
+            T sum{}, absolute{}, squares{}, integral{};
 
             __device__ void operator+=(const Range& other) {
                 low  = cuda::std::fmin(low, other.low);
@@ -238,6 +279,7 @@ namespace pyro {
                 sum += other.sum;
                 absolute += other.absolute;
                 squares += other.squares;
+                integral += other.integral;
             }
         };
 
@@ -248,24 +290,24 @@ namespace pyro {
             View field;
 
             __device__ void accumulate(Partial& total, unsigned i) const {
-                const auto data = load(field, index(i));
-#pragma unroll
-                for (int c = 0; c < channels; ++c) {
+                visit<View>(i, [&]<int c, typename Lattice>(int3 p, T weight) {
                     auto& result = total.values[c];
-                    const T v    = data[c];
+                    const T v    = read<c>(field, p);
                     result.low   = cuda::std::fmin(result.low, v);
                     result.high  = cuda::std::fmax(result.high, v);
                     result.sum += v;
                     result.absolute += cuda::std::abs(v);
                     result.squares += v * v;
-                }
+                    result.integral += weight * v;
+                });
             }
 
             __device__ void finish(const Partial& total, detail::ChannelResults<View, FieldStatistics<T>>& output) const {
 #pragma unroll
                 for (int c = 0; c < channels; ++c) {
                     const auto& r = total.values[c];
-                    const FieldStatistics<T> result{r.low, r.high, r.sum, r.sum / count, r.absolute / count, cuda::std::sqrt(r.squares / count), cuda::std::fmax(-r.low, r.high), volume * r.sum};
+                    const auto n  = samples<View>(c);
+                    const FieldStatistics<T> result{r.low, r.high, r.sum, r.sum / n, r.absolute / n, cuda::std::sqrt(r.squares / n), cuda::std::fmax(-r.low, r.high), volume * r.integral};
                     if constexpr (channels == 1) output = result;
                     else output[c] = result;
                 }
@@ -280,31 +322,28 @@ namespace pyro {
             Reference reference;
 
             __device__ void accumulate(Partial& total, unsigned i) const {
-                const int3 p     = index(i);
-                const auto value = load(field, p);
-                const auto exact = [&] {
-                    if constexpr (detail::DiagnosticView<Reference, Domain>) return load(reference, p);
-                    else if constexpr (std::is_void_v<typename View::Lattice>) {
-                        return cuda::std::array<T, 3>{T(reference(Domain::template index_to_world<View::FieldType::X::location>(p)).x), T(reference(Domain::template index_to_world<View::FieldType::Y::location>(p)).y), T(reference(Domain::template index_to_world<View::FieldType::Z::location>(p)).z)};
-                    } else {
-                        const auto v = reference(Domain::template index_to_world<View::Lattice::location>(p));
-                        if constexpr (channels == 1) return cuda::std::array<T, 1>{T(v)};
-                        else if constexpr (channels == 2) return cuda::std::array<T, 2>{T(v.x), T(v.y)};
-                        else if constexpr (channels == 3) return cuda::std::array<T, 3>{T(v.x), T(v.y), T(v.z)};
-                        else return cuda::std::array<T, 4>{T(v.x), T(v.y), T(v.z), T(v.w)};
-                    }
-                }();
-#pragma unroll
-                for (int c = 0; c < channels; ++c) {
-                    total.values[c].add(T(value[c]) - T(exact[c]));
-                    total.values[channels + c].add(T(exact[c]));
-                }
+                visit<View>(i, [&]<int c, typename Lattice>(int3 p, T weight) {
+                    const T exact = [&]() -> T {
+                        if constexpr (detail::DiagnosticView<Reference, Domain>) return read<c>(reference, p);
+                        else {
+                            const auto value = reference(Domain::template index_to_world<Lattice::location>(p));
+                            if constexpr (channels == 1) return value;
+                            else if constexpr (c == 0) return value.x;
+                            else if constexpr (c == 1) return value.y;
+                            else if constexpr (c == 2) return value.z;
+                            else return value.w;
+                        }
+                    }();
+                    total.values[c].add(read<c>(field, p) - exact, weight);
+                    total.values[channels + c].add(exact, weight);
+                });
             }
 
             __device__ void finish(const Partial& total, detail::ChannelResults<View, ErrorStatistics<T>>& output) const {
 #pragma unroll
                 for (int c = 0; c < channels; ++c) {
-                    const ErrorStatistics<T> result{total.values[c].norms(count), total.values[channels + c].norms(count)};
+                    const auto n = samples<View>(c);
+                    const ErrorStatistics<T> result{total.values[c].norms(n), total.values[channels + c].norms(n)};
                     if constexpr (channels == 1) output = result;
                     else output[c] = result;
                 }
@@ -317,12 +356,10 @@ namespace pyro {
             View velocity;
 
             __device__ void accumulate(Partial& total, unsigned i) const {
-                const auto data = load(velocity, index(i));
-#pragma unroll
-                for (int c = 0; c < 3; ++c) {
-                    const T v = data[c];
-                    total.values[c] += v * v;
-                }
+                visit<View>(i, [&]<int c, typename Lattice>(int3 p, T weight) {
+                    const T v = read<c>(velocity, p);
+                    total.values[c] += weight * v * v;
+                });
             }
 
             __device__ void finish(const Partial& total, EnergyStatistics<T>& output) const {
@@ -336,45 +373,47 @@ namespace pyro {
             }
         };
 
-        template <int accuracy, typename View>
+        template <int accuracy, typename View, typename Rules, typename Values>
         struct Vorticity {
+            using Curl = typename VectorField<Domain, FP32, detail::curl_layout<View>, Storage::Linear, NoGhost>::ReadView;
             struct Component {
-                T squares{}, peak{};
+                T squares{}, peak{}, integral{};
 
                 __device__ void operator+=(const Component& other) {
                     squares += other.squares;
+                    integral += other.integral;
                     peak = cuda::std::fmax(peak, other.peak);
                 }
             };
 
             using Partial = Totals<Component, 3>;
             View velocity;
+            Rules rules;
+            Values values;
 
             __device__ void accumulate(Partial& total, unsigned i) const {
-                const int3 p    = index(i);
-                const auto curl = [&] {
-                    if constexpr (std::is_void_v<typename View::Lattice>) {
-                        const cuda::std::array<Boundary<float>, 3> periodic{};
-                        const cuda::std::array<BoundaryValues<float>, 3> zero{};
-                        return float3{Operators<accuracy>::template curl<Axis::X>(velocity, p, periodic, zero), Operators<accuracy>::template curl<Axis::Y>(velocity, p, periodic, zero), Operators<accuracy>::template curl<Axis::Z>(velocity, p, periodic, zero)};
-                    } else return Operators<accuracy>::curl(velocity, p, Boundary<float3>{}, BoundaryValues<float3>{});
-                }();
-                const auto data = cuda::std::bit_cast<cuda::std::array<float, 3>>(curl);
-#pragma unroll
-                for (int c = 0; c < 3; ++c) {
-                    const T v = data[c];
-                    total.values[c].squares += v * v;
-                    total.values[c].peak = cuda::std::fmax(total.values[c].peak, cuda::std::abs(v));
-                }
+                visit<Curl>(i, [&]<int c, typename Lattice>(int3 p, T weight) {
+                    const T v = [&] {
+                        if constexpr (std::is_void_v<typename View::Lattice>) return Operators<accuracy>::template curl<Axis(c)>(velocity, p, rules, values);
+                        else {
+                            const auto curl = Operators<accuracy>::curl(velocity, p, rules, values);
+                            return FieldAxis<Lattice, Axis(c)>::component(curl);
+                        }
+                    }();
+                    auto& component = total.values[c];
+                    component.squares += v * v;
+                    component.integral += weight * v * v;
+                    component.peak = cuda::std::fmax(component.peak, cuda::std::abs(v));
+                });
             }
 
             __device__ void finish(const Partial& total, VorticityStatistics<T>& output) const {
                 VorticityStatistics<T> result{};
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
-                    result.rms[c]              = cuda::std::sqrt(total.values[c].squares / count);
+                    result.rms[c]              = cuda::std::sqrt(total.values[c].squares / samples<Curl>(c));
                     result.maximum_absolute[c] = total.values[c].peak;
-                    result.squared_integral += volume * total.values[c].squares;
+                    result.squared_integral += volume * total.values[c].integral;
                 }
                 result.enstrophy = T(.5) * result.squared_integral;
                 output           = result;
@@ -432,7 +471,7 @@ namespace pyro {
             }
         };
 
-        template <int order, typename Faces>
+        template <typename Faces>
         struct Courant {
             struct Partial {
                 T x{}, y{}, z{}, outflow{}, speed_squared{};
@@ -450,22 +489,16 @@ namespace pyro {
             T dt;
 
             __device__ void accumulate(Partial& total, unsigned i) const {
-                constexpr auto n   = Domain::resolution;
-                const int3 p       = index(i);
-                const T x          = faces.x.load(p);
-                const T y          = faces.y.load(p);
-                const T z          = faces.z.load(p);
-                constexpr int axes = static_cast<int>(Faces::FieldType::periodic);
-                const T right      = faces.x.load((axes & 1) && p.x + 1 == n.x ? 0 : p.x + 1, p.y, p.z);
-                const T top        = faces.y.load(p.x, (axes & 2) && p.y + 1 == n.y ? 0 : p.y + 1, p.z);
-                const T back       = faces.z.load(p.x, p.y, (axes & 4) && p.z + 1 == n.z ? 0 : p.z + 1);
-                using Cell         = Field<Domain, FP32, Location::Cell, Storage::Linear, Faces::FieldType::periodic, NoGhost>;
-                const auto flux    = [&]<Axis axis>() {
-                    const T lo = Interface<Cell, axis>::template speed<order>(faces, p, 0u);
-                    const T hi = Interface<Cell, axis>::template speed<order>(faces, Interface<Cell, axis>::right(p), 0u);
-                    return (cuda::std::fmax(-lo, T(0)) + cuda::std::fmax(hi, T(0))) / T(FieldAxis<Cell, axis>::spacing);
-                };
-                const T rate = flux.template operator()<Axis::X>() + flux.template operator()<Axis::Y>() + flux.template operator()<Axis::Z>();
+                const int3 p     = index(i);
+                const T x        = faces.x.load(p);
+                const T y        = faces.y.load(p);
+                const T z        = faces.z.load(p);
+                const T right    = faces.x.load(p.x + 1, p.y, p.z);
+                const T top      = faces.y.load(p.x, p.y + 1, p.z);
+                const T back     = faces.z.load(p.x, p.y, p.z + 1);
+                constexpr auto h = Domain::spacing;
+                const auto flux  = [](T a, T b) { return cuda::std::fmax(-a, T(0)) + cuda::std::fmax(b, T(0)); };
+                const T rate     = flux(x, right) / h.x + flux(y, top) / h.y + flux(z, back) / h.z;
                 const T u = x + right, v = y + top, w = z + back;
                 total += Partial{cuda::std::fmax(cuda::std::abs(x), cuda::std::abs(right)), cuda::std::fmax(cuda::std::abs(y), cuda::std::abs(top)), cuda::std::fmax(cuda::std::abs(z), cuda::std::abs(back)), rate, T(.25) * (u * u + v * v + w * w)};
             }
@@ -479,17 +512,13 @@ namespace pyro {
             }
         };
 
-        template <int accuracy, typename Faces, typename Target>
+        template <typename Faces, typename Target>
         struct Divergence {
             using Partial = Totals<Moments, 2>;
             Faces faces;
             Target target;
 
-            __device__ T value(int3 p) const {
-                const cuda::std::array<Boundary<float>, 3> periodic{};
-                const cuda::std::array<BoundaryValues<float>, 3> zero{};
-                return Operators<accuracy>::divergence(faces, p, periodic, zero);
-            }
+            __device__ T value(int3 p) const { return Operators<2>::divergence(faces, p); }
 
             __device__ T prescribed(int3 p) const {
                 if constexpr (std::is_null_pointer_v<Target>) return T(0);
@@ -510,7 +539,7 @@ namespace pyro {
         struct ProjectionResidual {
             using Partial = Totals<Moments, 4>;
             Op op;
-            Divergence<Op::accuracy, Faces, Target> velocity;
+            Divergence<Faces, Target> velocity;
             Rhs rhs;
             Read phi;
 
@@ -528,10 +557,10 @@ namespace pyro {
             __device__ void finish(const Partial& total, ProjectionStatistics<T>& output) const { output = {total.values[0].norms(count), total.values[1].norms(count), total.values[2].norms(count), total.values[3].norms(count)}; }
         };
 
-        template <int accuracy, int transfer_order, typename Cells, typename Faces, typename Target>
+        template <typename Cells, typename Faces, typename Target>
         struct Consistency {
             using Partial = Totals<Moments, 5>;
-            Divergence<accuracy, Faces, Target> velocity;
+            Divergence<Faces, Target> velocity;
             Cells cells;
             unsigned fixed;
             BoundaryValues<float> values;
@@ -546,20 +575,17 @@ namespace pyro {
                     const auto interpolate = [&](int delta) {
                         int3 q = p;
                         Geometry::component(q) += delta;
-                        return ProjectionBoundary<Cells::FieldType::periodic>::template predict<axis, transfer_order>(cells, q, fixed, values);
+                        return ProjectionBoundary::predict<axis>(cells, q, fixed, values);
                     };
                     const float center = interpolate(0);
-                    difference.add(T(center) - T(face.load(p)));
-                    if constexpr (!Geometry::periodic) {
-                        const float next = interpolate(1);
-                        if (Geometry::component(p) == Geometry::length - 1) {
-                            int3 end = p;
-                            ++Geometry::component(end);
-                            difference.add(T(next) - T(face.load(end)));
-                        }
-                        return (next - center) * (1.f / Geometry::spacing);
+                    difference.add(T(center) - T(face.load(p)), Geometry::component(p) == 0 ? T(.5) : T(1));
+                    const float next = interpolate(1);
+                    if (Geometry::component(p) == Geometry::length - 1) {
+                        int3 end = p;
+                        ++Geometry::component(end);
+                        difference.add(T(next) - T(face.load(end)), T(.5));
                     }
-                    return Difference<accuracy>::template first<Placement::Staggered, true>([&](int delta) { return delta == 0 ? center : interpolate(delta); }, 1.f / Geometry::spacing);
+                    return (next - center) * (1.f / Geometry::spacing);
                 };
                 const float x = direction.template operator()<Axis::X>(velocity.faces.x);
                 const float y = direction.template operator()<Axis::Y>(velocity.faces.y);
@@ -571,7 +597,7 @@ namespace pyro {
         };
 
     private:
-        static constexpr std::size_t scratch_bytes = Reduce::template byte_count<Totals<Moments, 8>>;
+        static constexpr std::size_t scratch_bytes = TransformReduce<Domain::template index_box<Location::Vertex>().size(), threads, block_limit>::template byte_count<Totals<Moments, 8>>;
         cuda::stream_ref stream;
         cuda::buffer<std::byte, cuda::mr::device_accessible> scratch;
 
@@ -579,12 +605,6 @@ namespace pyro {
             constexpr auto n   = Domain::resolution;
             const unsigned row = i / n.x;
             return {static_cast<int>(i % n.x), static_cast<int>(row % n.y), static_cast<int>(row / n.y)};
-        }
-
-        template <typename View>
-        __device__ static auto load(View field, int3 p) {
-            if constexpr (std::is_void_v<typename View::Lattice>) return cuda::std::array<float, detail::channel_count<View>>{field.x.load(p), field.y.load(p), field.z.load(p)};
-            else return cuda::std::bit_cast<cuda::std::array<float, detail::channel_count<View>>>(field.load(p));
         }
     };
 }

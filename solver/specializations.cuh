@@ -6,7 +6,7 @@
 #include <tuple>
 
 namespace pyro::compiled {
-    enum struct PressureMethod { FFT, Multigrid, CG, DiagonalPCG, CachedDiagonalPCG, MGPCG };
+    enum struct PressureMethod { Multigrid, CG, DiagonalPCG, CachedDiagonalPCG, MGPCG };
 
     struct PressureSolver {
         PressureMethod method;
@@ -21,7 +21,6 @@ namespace pyro::compiled {
 
     struct DiffusionScheme {
         DiffusionMethod method;
-        int order;
         KrylovMethod solver;
         Precision reduction;
         bool staged;
@@ -44,19 +43,27 @@ namespace pyro::compiled {
         constexpr bool operator==(const Drive&) const = default;
     };
 
-    using Domain   = Grid<CenteredUnitGrid<256>>;
-    using Faces    = VectorField<Domain, FP32, VectorLayout::MAC, Storage::Linear, PeriodicAxes::None, NoGhost>;
-    using Cell     = Field<Domain, FP32, Location::Cell, Storage::Linear, PeriodicAxes::None, NoGhost>;
-    using Matrix   = PoissonOperator<Domain, PeriodicAxes::None, PoissonStencil::Second, void>;
-    using MacEuler = Step<MacState<Faces>, PressureStage<Matrix, 2, StepControl::Fixed, Cell>, Integration::Euler>;
-    using Steps    = std::tuple<MacEuler>;
+    using Domain = Grid<CenteredUnitGrid<256>>;
+
+    using Faces    = VectorField<Domain, FP32, VectorLayout::MAC, Storage::Linear, NoGhost>;
+    using Cell     = Field<Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
+    using Matrix   = PoissonOperator<Domain, void>;
+    using MacEuler = Step<MacState<Faces>, PressureStage<Matrix, StepControl::Fixed, Cell>, Integration::Euler>;
+
+    using Steps = std::tuple<MacEuler>;
 
     template <typename Operator>
     struct Pressure;
 
     template <>
     struct Pressure<Matrix> {
-        static constexpr std::array solvers{PressureSolver{.method = PressureMethod::MGPCG, .reduction = Precision::Double, .guess = InitialGuess::Existing, .levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .inner = Precision::Double}};
+        static constexpr std::array solvers{
+            PressureSolver{.method = PressureMethod::CG, .reduction = Precision::Double, .guess = InitialGuess::Existing},
+            PressureSolver{.method = PressureMethod::DiagonalPCG, .reduction = Precision::Double, .guess = InitialGuess::Existing},
+            PressureSolver{.method = PressureMethod::CachedDiagonalPCG, .reduction = Precision::Double, .guess = InitialGuess::Existing},
+            PressureSolver{.method = PressureMethod::Multigrid, .reduction = Precision::Double, .guess = InitialGuess::Existing, .levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .inner = Precision::Double},
+            PressureSolver{.method = PressureMethod::MGPCG, .reduction = Precision::Double, .guess = InitialGuess::Existing, .levels = 6, .interpolation = IntergridMethod::Trilinear, .smoother = RelaxationMethod::WeightedJacobi, .inner = Precision::Double},
+        };
     };
 
     template <typename Advance>
@@ -67,7 +74,7 @@ namespace pyro::compiled {
         static constexpr std::array characteristic{CharacteristicConfig{AdvectionMethod::SemiLagrangian, TraceMethod::Midpoint, 1, Filter::Trilinear, Filter::Trilinear, Limiter::None, false, CarrierTime::Old}};
         static constexpr std::array<MomentumConfig, 0> momentum{};
         static constexpr std::array<DiffusionScheme, 0> viscosity{};
-        static constexpr std::array buoyancy{BuoyancySpec{BuoyancyMode::Combined, ForceDirection::Y, 2}};
+        static constexpr std::array buoyancy{BuoyancySpec{BuoyancyMode::Combined, ForceDirection::Y}};
         static constexpr std::array<Drive, 0> drives{};
     };
 

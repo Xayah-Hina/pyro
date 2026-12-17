@@ -1,31 +1,12 @@
 #usda 1.0
-(
-    defaultPrim = "World"
-    metersPerUnit = 1
-    upAxis = "Y"
-    timeCodesPerSecond = 24
-)
 
-def Xform "World" (
-    displayName = "Plume"
-)
+def Xform "World"
 {
     def Xform "Domain"
     {
         custom int3 pyro:resolution = (256, 256, 256)
         custom double3 pyro:origin = (-0.5, 0, -0.5)
         custom double3 pyro:extent = (1, 1, 1)
-        custom token pyro:periodic_axes = "none"
-
-        def Scope "Time"
-        {
-            custom token pyro:integration = "euler"
-            custom token pyro:mode = "fixed"
-            custom double pyro:dt = 0.004166666666666667
-            custom token pyro:stop = "steps"
-            custom int pyro:steps = 240
-            custom token pyro:update_order = "decay_then_sources"
-        }
 
         custom token pyro:boundary:x_low = "pressure_dirichlet"
         custom float pyro:boundary:x_low:value = 0
@@ -39,30 +20,14 @@ def Xform "World" (
         custom token pyro:boundary:z_high = "pressure_dirichlet"
         custom float pyro:boundary:z_high:value = 0
 
-        def Scope "Pressure"
+        def Scope "Time"
         {
-            custom token pyro:solver = "mgpcg"
-            custom token pyro:stencil = "div_grad_2"
-            custom token pyro:coefficient = "unit"
-            custom token pyro:expansion = "none"
-            custom bool pyro:project_initial = true
-            custom token pyro:first_guess = "zero"
-            custom token pyro:control = "fixed"
-            custom int pyro:restart_interval = 0
-            custom int pyro:iterations = 6
-            custom token pyro:initial_guess = "existing"
-            custom token pyro:reduction = "fp64"
-
-            def Scope "Multigrid"
-            {
-                custom int pyro:levels = 6
-                custom token pyro:interpolation = "trilinear"
-                custom token pyro:smoother = "weighted_jacobi"
-                custom int pyro:sweeps = 2
-                custom int pyro:coarse_steps = 32
-                custom float pyro:omega = 0.6666666666666666
-                custom token pyro:reduction = "fp64"
-            }
+            custom token pyro:integration = "euler"
+            custom token pyro:mode = "fixed"
+            custom double pyro:dt = 0.004166666666666667
+            custom token pyro:stop = "steps"
+            custom int pyro:steps = 240
+            custom token pyro:update_order = "decay_then_sources"
         }
 
         def Scope "Velocity"
@@ -72,11 +37,6 @@ def Xform "World" (
             custom token pyro:precision = "fp32"
             custom token pyro:storage = "linear"
             custom token pyro:initial = "zero"
-            custom float3 pyro:exterior:x_low = (0, 0, 0)
-            custom float3 pyro:exterior:x_high = (0, 0, 0)
-            custom float3 pyro:exterior:y_high = (0, 0, 0)
-            custom float3 pyro:exterior:z_low = (0, 0, 0)
-            custom float3 pyro:exterior:z_high = (0, 0, 0)
             custom token pyro:transport = "characteristic"
             custom int pyro:segments = 1
             custom token pyro:sampling = "software"
@@ -85,6 +45,11 @@ def Xform "World" (
             custom token pyro:velocity_filter = "trilinear"
             custom token pyro:filter = "trilinear"
             custom token pyro:limiter = "none"
+            custom float3 pyro:exterior:x_low = (0, 0, 0)
+            custom float3 pyro:exterior:x_high = (0, 0, 0)
+            custom float3 pyro:exterior:y_high = (0, 0, 0)
+            custom float3 pyro:exterior:z_low = (0, 0, 0)
+            custom float3 pyro:exterior:z_high = (0, 0, 0)
 
             def Scope "Viscosity"
             {
@@ -101,11 +66,6 @@ def Xform "World" (
                 custom token pyro:precision = "fp32"
                 custom token pyro:storage = "linear"
                 custom token pyro:initial = "zero"
-                custom float pyro:exterior:x_low = 0
-                custom float pyro:exterior:x_high = 0
-                custom float pyro:exterior:y_high = 0
-                custom float pyro:exterior:z_low = 0
-                custom float pyro:exterior:z_high = 0
                 custom token pyro:transport = "characteristic"
                 custom int pyro:segments = 1
                 custom token pyro:sampling = "software"
@@ -118,6 +78,11 @@ def Xform "World" (
                 custom token pyro:dissipation = "exponential"
                 custom token pyro:decay_phase = "after"
                 custom float pyro:half_life = 4
+                custom float pyro:exterior:x_low = 0
+                custom float pyro:exterior:x_high = 0
+                custom float pyro:exterior:y_high = 0
+                custom float pyro:exterior:z_low = 0
+                custom float pyro:exterior:z_high = 0
 
                 def Scope "Diffusion"
                 {
@@ -132,11 +97,6 @@ def Xform "World" (
                 custom token pyro:precision = "fp32"
                 custom token pyro:storage = "linear"
                 custom token pyro:initial = "zero"
-                custom float pyro:exterior:x_low = 0
-                custom float pyro:exterior:x_high = 0
-                custom float pyro:exterior:y_high = 0
-                custom float pyro:exterior:z_low = 0
-                custom float pyro:exterior:z_high = 0
                 custom token pyro:transport = "characteristic"
                 custom int pyro:segments = 1
                 custom token pyro:sampling = "software"
@@ -149,6 +109,11 @@ def Xform "World" (
                 custom token pyro:dissipation = "exponential"
                 custom token pyro:decay_phase = "after"
                 custom float pyro:half_life = 1
+                custom float pyro:exterior:x_low = 0
+                custom float pyro:exterior:x_high = 0
+                custom float pyro:exterior:y_high = 0
+                custom float pyro:exterior:z_low = 0
+                custom float pyro:exterior:z_high = 0
 
                 def Scope "Diffusion"
                 {
@@ -162,7 +127,6 @@ def Xform "World" (
             custom bool pyro:enabled = true
             custom token pyro:mode = "combined"
             custom token pyro:direction = "y"
-            custom int pyro:order = 2
             custom token pyro:phase = "stage"
             custom rel pyro:smoke = </World/Domain/Fields/Smoke>
             custom rel pyro:temperature = </World/Domain/Fields/Temperature>

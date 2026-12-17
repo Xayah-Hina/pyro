@@ -1,7 +1,7 @@
 #ifndef PYRO_GRID_BOUNDARY_CUH
 #define PYRO_GRID_BOUNDARY_CUH
-#include "types.cuh"
 #include "field.cuh"
+#include "types.cuh"
 #include <concepts>
 #include <cuda/std/array>
 #include <cuda/std/bit>
@@ -161,7 +161,7 @@ namespace pyro {
         template <typename View>
         void apply_constraints(View field, const BoundaryValues<T>& values, cuda::stream_ref stream) const {
             const auto apply = [&]<Axis axis>() {
-                if constexpr (BoundaryAxis<typename View::Lattice, axis>::on_grid && !BoundaryAxis<typename View::Lattice, axis>::periodic) {
+                if constexpr (BoundaryAxis<typename View::Lattice, axis>::on_grid) {
                     T low{}, high{};
                     const unsigned mask = constraint_mask(axis, values, low, high);
                     if (!mask) return;
@@ -183,7 +183,7 @@ namespace pyro {
                 constexpr int depth = Geometry::lower + Geometry::upper;
                 if constexpr (depth != 0) {
                     constexpr auto blocks = Geometry::template blocks<region>(depth);
-                    if constexpr (region == GhostRegion::Faces && !Geometry::periodic && Geometry::lower <= 1 && Geometry::upper <= 1 && std::same_as<Provider, BoundaryValues<T>>) {
+                    if constexpr (region == GhostRegion::Faces && Geometry::lower <= 1 && Geometry::upper <= 1 && std::same_as<Provider, BoundaryValues<T>>) {
                         cuda::std::array<Affine, channels> low{}, high{};
                         constexpr float distance = Geometry::on_grid ? Geometry::spacing : .5f * Geometry::spacing;
                         if ((!Geometry::lower || reflection(axis, Side::Low, Geometry::on_grid, distance, data, low)) && (!Geometry::upper || reflection(axis, Side::High, Geometry::on_grid, distance, data, high))) {
@@ -208,83 +208,78 @@ namespace pyro {
             if constexpr (dim < first) {
                 return field.load(index);
             } else {
-                constexpr auto axis = static_cast<Axis>(dim);
-                using Geometry      = BoundaryAxis<typename View::Lattice, axis>;
-                int& i              = Geometry::component(index);
-                if constexpr (Geometry::periodic) {
-                    if (static_cast<unsigned>(i) >= Geometry::length) i = Geometry::wrap(i);
-                    return extend<dim - 1, first, ghost>(field, index, values);
-                } else {
-                    constexpr bool single = ghost && Geometry::lower <= Geometry::length && Geometry::upper <= Geometry::length;
-                    const bool outside    = static_cast<unsigned>(i) >= Geometry::count;
-                    Affine maps[channels]{};
-                    T constant{};
-                    bool fixed = false;
-                    while (static_cast<unsigned>(i) >= Geometry::count) {
-                        const auto side = i < 0 ? Side::Low : Side::High;
-                        const int end   = i < 0 ? 0 : Geometry::count - 1;
-                        const auto mode = extension.at(axis, side);
-                        if (mode == Extension::Clamp) {
-                            i = end;
-                            break;
-                        }
-                        const auto prescribed = [&] {
-                            if constexpr (std::same_as<Values, BoundaryValues<T>>) return values.at(axis, side);
-                            else return values.at(axis, side, index);
-                        }();
-                        if (mode == Extension::Constant) {
-                            constant = prescribed;
-                            fixed    = true;
-                            break;
-                        }
-
-                        const int original   = i;
-                        const auto data      = cuda::std::bit_cast<cuda::std::array<float, channels>>(prescribed);
-                        const int source     = mode == Extension::Linear ? end : Geometry::mirror(i, side);
-                        const float distance = .5f * abs(original - source) * Geometry::spacing;
-                        bool second          = mode == Extension::Linear;
-                        if constexpr (Geometry::on_grid) {
-#pragma unroll
-                            for (int c = 0; c < channels; ++c) {
-                                const auto rule = conditions[c].at(axis, side);
-                                second |= mode == Extension::Constrained && rule.kind == Condition::Robin && rule.b != 0.f;
-                            }
-                        }
-
-                        cuda::std::array<float, channels> adjacent{};
-                        if (second) {
-                            i        = mode == Extension::Linear ? (end == 0 ? 1 : end - 1) : end;
-                            adjacent = cuda::std::bit_cast<cuda::std::array<float, channels>>(extend<dim - 1, first, ghost>(field, index, values));
-                        }
-                        i = source;
-
-#pragma unroll
-                        for (int c = 0; c < channels; ++c) {
-                            Affine map;
-                            if (mode == Extension::Odd) map.scale = -1.f;
-                            else if (mode == Extension::Linear) {
-                                const float depth = abs(original - end);
-                                map               = {1.f + depth, -depth * adjacent[c]};
-                            } else if (mode == Extension::Constrained) {
-                                const auto rule = conditions[c].at(axis, side);
-                                map             = Geometry::on_grid ? rule.affine(distance, data[c], adjacent[c]) : rule.affine(distance, data[c]);
-                            }
-                            if constexpr (single) maps[c] = map;
-                            else {
-                                maps[c].bias = maps[c].apply(map.bias);
-                                maps[c].scale *= map.scale;
-                            }
-                        }
-                        if constexpr (single) break;
+                constexpr auto axis   = static_cast<Axis>(dim);
+                using Geometry        = BoundaryAxis<typename View::Lattice, axis>;
+                int& i                = Geometry::component(index);
+                constexpr bool single = ghost && Geometry::lower <= Geometry::length && Geometry::upper <= Geometry::length;
+                const bool outside    = static_cast<unsigned>(i) >= Geometry::count;
+                Affine maps[channels]{};
+                T constant{};
+                bool fixed = false;
+                while (static_cast<unsigned>(i) >= Geometry::count) {
+                    const auto side = i < 0 ? Side::Low : Side::High;
+                    const int end   = i < 0 ? 0 : Geometry::count - 1;
+                    const auto mode = extension.at(axis, side);
+                    if (mode == Extension::Clamp) {
+                        i = end;
+                        break;
+                    }
+                    const auto prescribed = [&] {
+                        if constexpr (std::same_as<Values, BoundaryValues<T>>) return values.at(axis, side);
+                        else return values.at(axis, side, index);
+                    }();
+                    if (mode == Extension::Constant) {
+                        constant = prescribed;
+                        fixed    = true;
+                        break;
                     }
 
-                    const T sample = fixed ? constant : extend<dim - 1, first, ghost>(field, index, values);
-                    if (!outside) return sample;
-                    auto result = cuda::std::bit_cast<cuda::std::array<float, channels>>(sample);
+                    const int original   = i;
+                    const auto data      = cuda::std::bit_cast<cuda::std::array<float, channels>>(prescribed);
+                    const int source     = mode == Extension::Linear ? end : Geometry::mirror(i, side);
+                    const float distance = .5f * abs(original - source) * Geometry::spacing;
+                    bool second          = mode == Extension::Linear;
+                    if constexpr (Geometry::on_grid) {
 #pragma unroll
-                    for (int c = 0; c < channels; ++c) result[c] = maps[c].apply(result[c]);
-                    return cuda::std::bit_cast<T>(result);
+                        for (int c = 0; c < channels; ++c) {
+                            const auto rule = conditions[c].at(axis, side);
+                            second |= mode == Extension::Constrained && rule.kind == Condition::Robin && rule.b != 0.f;
+                        }
+                    }
+
+                    cuda::std::array<float, channels> adjacent{};
+                    if (second) {
+                        i        = mode == Extension::Linear ? (end == 0 ? 1 : end - 1) : end;
+                        adjacent = cuda::std::bit_cast<cuda::std::array<float, channels>>(extend<dim - 1, first, ghost>(field, index, values));
+                    }
+                    i = source;
+
+#pragma unroll
+                    for (int c = 0; c < channels; ++c) {
+                        Affine map;
+                        if (mode == Extension::Odd) map.scale = -1.f;
+                        else if (mode == Extension::Linear) {
+                            const float depth = abs(original - end);
+                            map               = {1.f + depth, -depth * adjacent[c]};
+                        } else if (mode == Extension::Constrained) {
+                            const auto rule = conditions[c].at(axis, side);
+                            map             = Geometry::on_grid ? rule.affine(distance, data[c], adjacent[c]) : rule.affine(distance, data[c]);
+                        }
+                        if constexpr (single) maps[c] = map;
+                        else {
+                            maps[c].bias = maps[c].apply(map.bias);
+                            maps[c].scale *= map.scale;
+                        }
+                    }
+                    if constexpr (single) break;
                 }
+
+                const T sample = fixed ? constant : extend<dim - 1, first, ghost>(field, index, values);
+                if (!outside) return sample;
+                auto result = cuda::std::bit_cast<cuda::std::array<float, channels>>(sample);
+#pragma unroll
+                for (int c = 0; c < channels; ++c) result[c] = maps[c].apply(result[c]);
+                return cuda::std::bit_cast<T>(result);
             }
         }
     };

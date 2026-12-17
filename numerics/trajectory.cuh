@@ -1,8 +1,7 @@
 #ifndef PYRO_NUMERICS_TRAJECTORY_CUH
 #define PYRO_NUMERICS_TRAJECTORY_CUH
-#include "types.cuh"
 #include "sampling.cuh"
-#include "transfer.cuh"
+#include "types.cuh"
 #include <concepts>
 #include <cuda/std/array>
 #include <cuda/stream>
@@ -47,53 +46,34 @@ namespace pyro {
     };
 
     template <typename Lattice>
-    concept TrajectoryTextureLattice = Lattice::layout == Storage::Array && (Lattice::periodic == PeriodicAxes::XYZ || (Lattice::GhostLayers::lower.x > 0 && Lattice::GhostLayers::lower.y > 0 && Lattice::GhostLayers::lower.z > 0 && Lattice::GhostLayers::upper.x > 0 && Lattice::GhostLayers::upper.y > 0 && Lattice::GhostLayers::upper.z > 0));
+    concept TrajectoryTextureLattice = Lattice::layout == Storage::Array && (Lattice::GhostLayers::lower.x > 0 && Lattice::GhostLayers::lower.y > 0 && Lattice::GhostLayers::lower.z > 0 && Lattice::GhostLayers::upper.x > 0 && Lattice::GhostLayers::upper.y > 0 && Lattice::GhostLayers::upper.z > 0);
 
     template <typename Field>
     concept TrajectoryTexture = TrajectoryTextureLattice<typename Field::ReadView::Lattice> || TrajectoryTextureLattice<typename Field::X>;
 
     template <TrajectoryTexture Field>
-        requires std::same_as<typename Field::Value, float3>
+        requires (Field::vector_layout == VectorLayout::MAC)
     struct TextureVelocity {
         using FieldType = Field;
-        using Sampler   = TextureSampler<Field, Field::periodic == PeriodicAxes::XYZ ? TextureAddress::Wrap : TextureAddress::Ghost>;
-        std::conditional_t<Sampler::planar, cuda::std::array<cudaTextureObject_t, 3>, cudaTextureObject_t> textures;
+        using Sampler   = TextureSampler<Field>;
+        cuda::std::array<cudaTextureObject_t, 3> textures;
     };
 
     namespace detail {
-        template <Filter filter, typename Domain, typename View, PeriodicAxes axes>
-        concept TraceVelocity = std::same_as<typename View::FieldType::Domain, Domain> && std::same_as<typename View::FieldType::Value, float3> && (View::FieldType::periodic == axes) && (axes == PeriodicAxes::XYZ || View::FieldType::vector_layout == VectorLayout::MAC) && (std::same_as<View, typename View::FieldType::ReadView> || (filter == Filter::Trilinear && std::same_as<View, TextureVelocity<typename View::FieldType>>) );
+        template <Filter filter, typename Domain, typename View>
+        concept TraceVelocity = std::same_as<typename View::FieldType::Domain, Domain> && std::same_as<typename View::FieldType::Value, float3> && (View::FieldType::vector_layout == VectorLayout::MAC) && (std::same_as<View, typename View::FieldType::ReadView> || (filter == Filter::Trilinear && std::same_as<View, TextureVelocity<typename View::FieldType>>) );
 
         template <typename View, typename Domain, bool writable>
-        concept TraceCoordinate = FieldView<View, writable> && std::same_as<typename View::Lattice::Domain, Domain> && (View::Lattice::periodic == PeriodicAxes::XYZ);
-
-        template <typename View, typename Domain, bool writable>
-        concept TraceMap = (TraceCoordinate<View, Domain, writable> && (std::same_as<typename View::Lattice::Format, FP32x4> || (std::same_as<typename View::Lattice::Format, FP32> && std::same_as<typename View::FieldType::Value, float3>) )) || (std::same_as<View, cuda::std::array<typename View::value_type, 3>> && TraceCoordinate<typename View::value_type, Domain, writable> && std::same_as<typename View::value_type::FieldType::Format, FP32>);
-
-        template <typename View, typename Domain, PeriodicAxes axes, bool writable>
-        concept EventMap = (axes != PeriodicAxes::XYZ) && std::same_as<typename View::FieldType::Domain, Domain> && (View::FieldType::periodic == axes) && std::same_as<typename View::FieldType::Format, FP32x4> && FieldView<View, writable>;
+        concept EventMap = FieldView<View, writable> && OnGrid<View, Domain> && std::same_as<typename View::FieldType::Value, float4> && std::same_as<typename View::FieldType::Format, FP32x4>;
 
         template <typename Scheme, TraceDirection direction, Filter filter, typename Write, typename... Frames>
         __global__ void trace_map(Write dst, float dt, Frames... frames) {
-            constexpr auto n = [] {
-                if constexpr (requires { typename Write::value_type; }) return Write::value_type::Lattice::active_box.extent;
-                else return Write::Lattice::active_box.extent;
-            }();
+            constexpr auto n = Write::Lattice::active_box.extent;
             const int3 index = Block3D<32, 4, 2>::index();
             if (!Block3D<32, 4, 2>::contains(index, n)) return;
-            if constexpr (requires { typename Write::value_type; }) {
-                constexpr auto site = Write::value_type::Lattice::location;
-                const auto point    = Scheme::template trace_at<direction, site, filter>(index, dt, frames...);
-                dst[0].store(index, point.x);
-                dst[1].store(index, point.y);
-                dst[2].store(index, point.z);
-            } else {
-                constexpr auto site = Write::Lattice::location;
-                const auto point    = Scheme::template trace_at<direction, site, filter>(index, dt, frames...);
-                if constexpr (Write::FieldType::periodic != PeriodicAxes::XYZ) dst.store(index, point.pack());
-                else if constexpr (std::same_as<typename Write::FieldType::Value, float4>) dst.store(index, {point.x, point.y, point.z, 0.f});
-                else dst.store(index, point);
-            }
+            constexpr auto site = Write::Lattice::location;
+            const auto point    = Scheme::template trace_at<direction, site, filter>(index, dt, frames...);
+            dst.store(index, point.pack());
         }
     }
 
@@ -102,31 +82,8 @@ namespace pyro {
     struct Trajectory {
         using Domain = GridType;
 
-        template <TraceDirection direction, typename Velocity>
-        __device__ static float3 integrate(float3 point, float dt, const Velocity& velocity) {
-            constexpr float start = direction == TraceDirection::Forward ? 0.f : 1.f;
-            return advance<direction>(point, dt, velocity(point, start), velocity, nullptr);
-        }
-
-        template <TraceDirection direction, Filter filter, typename... Frames>
-            requires (sizeof...(Frames) == 1 || sizeof...(Frames) == 2) && (detail::TraceVelocity<filter, Domain, Frames, PeriodicAxes::XYZ> && ...)
-        __device__ static float3 trace(float3 point, float dt, const Frames&... frames) {
-            return integrate<direction>(point, dt, [&](float3 p, float time) { return sample<filter, Location::Cell>(p, time, frames...); });
-        }
-
-        template <TraceDirection direction, Location site, Filter filter, typename... Frames>
-            requires (sizeof...(Frames) == 1 || sizeof...(Frames) == 2) && (detail::TraceVelocity<filter, Domain, Frames, PeriodicAxes::XYZ> && ...)
-        __device__ static float3 trace_at(int3 index, float dt, const Frames&... frames) {
-            const auto point = Domain::template index_to_grid<site>(index);
-            if constexpr (filter == Filter::Trilinear || filter == Filter::CatmullRom) {
-                constexpr float start = direction == TraceDirection::Forward ? 0.f : 1.f;
-                const auto first      = sample<filter, site>(index, start, frames...);
-                return advance<direction>(point, dt, first, [&](float3 p, float time) { return sample<filter, Location::Cell>(p, time, frames...); }, nullptr);
-            } else return trace<direction, filter>(point, dt, frames...);
-        }
-
         template <TraceDirection direction, Filter filter, typename Boundary, typename... Frames>
-            requires (sizeof...(Frames) == 1 || sizeof...(Frames) == 2) && (Boundary::periodic != PeriodicAxes::XYZ) && (detail::TraceVelocity<filter, Domain, Frames, Boundary::periodic> && ...)
+            requires (sizeof...(Frames) == 1 || sizeof...(Frames) == 2) && (detail::TraceVelocity<filter, Domain, Frames> && ...)
         __device__ static TraceResult trace(float3 point, float dt, const Boundary& boundary, const Frames&... frames) {
             const auto velocity = [&](float3 p, float time) {
                 const auto position = boundary.template restrict_point<Domain>(p);
@@ -138,83 +95,6 @@ namespace pyro {
                     },
                     frames...);
             };
-            constexpr float start = direction == TraceDirection::Forward ? 0.f : 1.f;
-            return advance<direction>(point, dt, velocity(point, start), velocity, boundary);
-        }
-
-        template <TraceDirection direction, Location site, Filter filter, typename Boundary, typename... Frames>
-            requires (Boundary::periodic != PeriodicAxes::XYZ)
-        __device__ static TraceResult trace_at(int3 index, float dt, const Boundary& boundary, const Frames&... frames) {
-            return trace<direction, filter>(Domain::template index_to_grid<site>(index), dt, boundary, frames...);
-        }
-
-        template <TraceDirection direction, Filter filter, typename View, typename Write>
-            requires detail::TraceVelocity<filter, Domain, View, PeriodicAxes::XYZ> && detail::TraceMap<Write, Domain, true>
-        static void map(View velocity, Write dst, float dt, cuda::stream_ref stream) {
-            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, velocity);
-        }
-
-        template <TraceDirection direction, Filter filter, typename Current, typename Next, typename Write>
-            requires detail::TraceVelocity<filter, Domain, Current, PeriodicAxes::XYZ> && detail::TraceVelocity<filter, Domain, Next, PeriodicAxes::XYZ> && detail::TraceMap<Write, Domain, true>
-        static void map(Current current, Next next, Write dst, float dt, cuda::stream_ref stream) {
-            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, current, next);
-        }
-
-        template <TraceDirection direction, Filter filter, typename View, typename Write, typename Boundary>
-            requires detail::TraceVelocity<filter, Domain, View, Boundary::periodic> && detail::EventMap<Write, Domain, Boundary::periodic, true>
-        static void map(View velocity, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
-            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, boundary, velocity);
-        }
-
-        template <TraceDirection direction, Filter filter, typename Current, typename Next, typename Write, typename Boundary>
-            requires detail::TraceVelocity<filter, Domain, Current, Boundary::periodic> && detail::TraceVelocity<filter, Domain, Next, Boundary::periodic> && detail::EventMap<Write, Domain, Boundary::periodic, true>
-        static void map(Current current, Next next, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
-            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, boundary, current, next);
-        }
-
-    private:
-        static constexpr auto threads = Block3D<32, 4, 2>::threads;
-
-        template <typename Write>
-        static constexpr dim3 map_blocks = [] {
-            constexpr auto n = [] {
-                if constexpr (requires { typename Write::value_type; }) return Write::value_type::Lattice::active_box.extent;
-                else return Write::Lattice::active_box.extent;
-            }();
-            return Block3D<32, 4, 2>::blocks(n);
-        }();
-
-        template <Filter filter, Location site, typename Point, typename View, typename... Next>
-        __device__ static float3 sample(Point point, float time, const View& current, const Next&... next) {
-            const auto read = [&]<typename Frame>(const Frame& frame) {
-                if constexpr (requires { frame.textures; }) {
-                    if constexpr (std::same_as<Point, int3>) return Frame::Sampler::sample(frame.textures, Domain::template index_to_grid<site>(point));
-                    else return Frame::Sampler::sample(frame.textures, point);
-                } else if constexpr (std::same_as<Point, int3>) {
-                    if constexpr (std::is_void_v<typename Frame::Lattice>) {
-                        const cuda::std::array<Boundary<float>, 3> periodic{};
-                        const cuda::std::array<BoundaryValues<float>, 3> zero{};
-                        return Transfer < filter == Filter::Trilinear ? 2 : 4 > ::template at<site>(frame, point, periodic, zero);
-                    } else return Transfer < filter == Filter::Trilinear ? 2 : 4 > ::template at<site>(frame, point, Boundary<float3>{}, BoundaryValues<float3>{});
-                } else return Sampler<filter, true>::sample_periodic(frame, point);
-            };
-            return interpolate(time, read, current, next...);
-        }
-
-        template <typename Read, typename View, typename... Next>
-        __device__ static float3 interpolate(float time, const Read& read, const View& current, const Next&... next) {
-            if constexpr (sizeof...(Next) == 0) return read(current);
-            else {
-                if (time == 0.f) return read(current);
-                if (time == 1.f) return read(next...);
-                const auto a = read(current);
-                const auto b = read(next...);
-                return {fmaf(time, b.x - a.x, a.x), fmaf(time, b.y - a.y, a.y), fmaf(time, b.z - a.z, a.z)};
-            }
-        }
-
-        template <TraceDirection direction, typename Velocity, typename Boundary>
-        __device__ static auto advance(float3 point, float dt, float3 first, const Velocity& velocity, const Boundary& boundary) {
             TraceResult result{point, direction == TraceDirection::Forward ? 1.f : 0.f};
             constexpr bool forward = direction == TraceDirection::Forward;
             constexpr auto inv     = Domain::inverse_spacing;
@@ -226,7 +106,7 @@ namespace pyro {
             for (int j = 0; j < segments; ++j) {
                 const auto time     = [&](float c) { return (forward ? j + c : (segments - j) - c) / segments; };
                 const auto previous = point;
-                const auto k1       = increment(j == 0 ? first : velocity(point, time(0.f)));
+                const auto k1       = increment(velocity(point, time(0.f)));
                 if constexpr (method == TraceMethod::Euler) {
                     point = shift(point, k1, 1.f);
                 } else if constexpr (method == TraceMethod::Heun) {
@@ -246,14 +126,44 @@ namespace pyro {
                         point         = shift(point, {k1.x + 2.f * (k2.x + k3.x) + k4.x, k1.y + 2.f * (k2.y + k3.y) + k4.y, k1.z + 2.f * (k2.z + k3.z) + k4.z}, 1.f / 6.f);
                     }
                 }
-                if constexpr (!std::is_null_pointer_v<Boundary>) {
-                    if (boundary.template intersect<Domain, direction>(previous, point, time(0.f), time(1.f), velocity, result)) return result;
-                }
+                if (boundary.template intersect<Domain, direction>(previous, point, time(0.f), time(1.f), velocity, result)) return result;
             }
-            if constexpr (std::is_null_pointer_v<Boundary>) return point;
+            result.point = point;
+            return result;
+        }
+
+        template <TraceDirection direction, Location site, Filter filter, typename Boundary, typename... Frames>
+        __device__ static TraceResult trace_at(int3 index, float dt, const Boundary& boundary, const Frames&... frames) {
+            return trace<direction, filter>(Domain::template index_to_grid<site>(index), dt, boundary, frames...);
+        }
+
+        template <TraceDirection direction, Filter filter, typename View, typename Write, typename Boundary>
+            requires detail::TraceVelocity<filter, Domain, View> && detail::EventMap<Write, Domain, true>
+        static void map(View velocity, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
+            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, boundary, velocity);
+        }
+
+        template <TraceDirection direction, Filter filter, typename Current, typename Next, typename Write, typename Boundary>
+            requires detail::TraceVelocity<filter, Domain, Current> && detail::TraceVelocity<filter, Domain, Next> && detail::EventMap<Write, Domain, true>
+        static void map(Current current, Next next, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
+            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, boundary, current, next);
+        }
+
+    private:
+        static constexpr auto threads = Block3D<32, 4, 2>::threads;
+
+        template <typename Write>
+        static constexpr dim3 map_blocks = Block3D<32, 4, 2>::blocks(Write::Lattice::active_box.extent);
+
+        template <typename Read, typename View, typename... Next>
+        __device__ static float3 interpolate(float time, const Read& read, const View& current, const Next&... next) {
+            if constexpr (sizeof...(Next) == 0) return read(current);
             else {
-                result.point = point;
-                return result;
+                if (time == 0.f) return read(current);
+                if (time == 1.f) return read(next...);
+                const auto a = read(current);
+                const auto b = read(next...);
+                return {fmaf(time, b.x - a.x, a.x), fmaf(time, b.y - a.y, a.y), fmaf(time, b.z - a.z, a.z)};
             }
         }
     };

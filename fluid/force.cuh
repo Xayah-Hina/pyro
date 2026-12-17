@@ -1,7 +1,7 @@
 #ifndef PYRO_FLUID_FORCE_CUH
 #define PYRO_FLUID_FORCE_CUH
-#include "types.cuh"
 #include "source.cuh"
+#include "types.cuh"
 #include <concepts>
 #include <cuda/stream>
 #include <type_traits>
@@ -34,7 +34,7 @@ namespace pyro {
                         return FieldAxis<Lattice, axis>::component(v);
                     }
                 }();
-                const float w = detail::source_value<Lattice, 2>(drive.mask, index);
+                const float w = detail::source_value<Lattice>(drive.mask, index);
                 if (w == 0.f) return u;
                 return fmaf(dt * drive.rate * w, drive.template target<Lattice, axis>(index) - old, u);
             }
@@ -49,7 +49,7 @@ namespace pyro {
 
         template <typename Lattice, Axis axis>
         __device__ float apply(int3 index, float u, float dt) const {
-            const float w = detail::source_value<Lattice, 2>(mask, index);
+            const float w = detail::source_value<Lattice>(mask, index);
             if (w == 0.f) return u;
             const float desired = target<Lattice, axis>(index);
             if constexpr (mode == VelocityMode::Acceleration) return fmaf(dt * w, desired, u);
@@ -62,8 +62,8 @@ namespace pyro {
         __device__ float target(int3 index) const {
             if constexpr (std::same_as<std::remove_cv_t<Input>, float3>) return FieldAxis<Lattice, axis>::component(value);
             else if constexpr (requires { typename Input::FieldType; }) {
-                static_assert(std::same_as<typename Lattice::Domain, typename Input::FieldType::Domain> && Input::FieldType::periodic == Lattice::periodic);
-                if constexpr (!Input::FieldType::is_packed) return detail::source_value<Lattice, 2>(FieldAxis<Lattice, axis>::component(value), index);
+                static_assert(std::same_as<typename Lattice::Domain, typename Input::FieldType::Domain>);
+                if constexpr (!Input::FieldType::is_packed) return detail::source_value<Lattice>(FieldAxis<Lattice, axis>::component(value), index);
                 else {
                     Boundary<float3> boundary{};
                     constexpr auto clamp = Extension::Clamp;

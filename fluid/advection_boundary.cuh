@@ -41,20 +41,11 @@ namespace pyro {
         }
     };
 
-    template <PeriodicAxes axes, bool velocity>
-    struct AdvectionBoundary {
-        static constexpr PeriodicAxes periodic    = axes;
+    template <bool velocity>
+    struct AdvectionBoundary : FlowBoundary {
         static constexpr bool transports_velocity = velocity;
-        unsigned walls{};
-
-        constexpr explicit AdvectionBoundary(const FlowConditions& conditions) {
-            for (int d = 0; d < 3; ++d) {
-                if (static_cast<int>(axes) & (1 << d)) continue;
-                const auto axis = static_cast<Axis>(d);
-                for (auto side : {Side::Low, Side::High})
-                    if (conditions.at(axis, side).is_wall()) walls |= FlowFace::bit(axis, side);
-            }
-        }
+        constexpr explicit AdvectionBoundary(const FlowConditions& conditions)
+            : FlowBoundary(conditions) {}
 
         template <typename T, Axis component>
         constexpr Boundary<T> extension() const {
@@ -77,9 +68,9 @@ namespace pyro {
         template <typename Domain>
         __device__ static float3 restrict_point(float3 p) {
             constexpr auto n = Domain::resolution;
-            if constexpr (!(static_cast<int>(axes) & 1)) p.x = fminf(fmaxf(p.x, 0.f), n.x);
-            if constexpr (!(static_cast<int>(axes) & 2)) p.y = fminf(fmaxf(p.y, 0.f), n.y);
-            if constexpr (!(static_cast<int>(axes) & 4)) p.z = fminf(fmaxf(p.z, 0.f), n.z);
+            p.x              = fminf(fmaxf(p.x, 0.f), n.x);
+            p.y              = fminf(fmaxf(p.y, 0.f), n.y);
+            p.z              = fminf(fmaxf(p.z, 0.f), n.z);
             return p;
         }
 
@@ -88,19 +79,17 @@ namespace pyro {
             constexpr auto n = Domain::resolution;
             float fraction   = 2.f;
             const auto test  = [&]<Axis axis>(float a, float b, float length) {
-                if constexpr (!(static_cast<int>(axes) & (1 << static_cast<int>(axis)))) {
-                    if (!((b <= 0.f && b < a) || (b >= length && b > a))) return;
-                    const auto side = b <= 0.f ? Side::Low : Side::High;
-                    if (walls & FlowFace::bit(axis, side)) {
-                        result.event = TraceEvent::WallContact;
-                        return;
-                    }
-                    const float lambda = ((side == Side::Low ? 0.f : length) - a) / (b - a);
-                    if (lambda < fraction) {
-                        fraction    = lambda;
-                        result.axis = axis;
-                        result.side = side;
-                    }
+                if (!((b <= 0.f && b < a) || (b >= length && b > a))) return;
+                const auto side = b <= 0.f ? Side::Low : Side::High;
+                if (walls & FlowFace::bit(axis, side)) {
+                    result.event = TraceEvent::WallContact;
+                    return;
+                }
+                const float lambda = ((side == Side::Low ? 0.f : length) - a) / (b - a);
+                if (lambda < fraction) {
+                    fraction    = lambda;
+                    result.axis = axis;
+                    result.side = side;
                 }
             };
             test.template operator()<Axis::X>(start.x, end.x, n.x);
@@ -130,20 +119,14 @@ namespace pyro {
             const auto fold    = [&]<Axis axis>() {
                 using Geometry = BoundaryAxis<typename View::Lattice, axis>;
                 int& i         = Geometry::component(index);
-                if constexpr (Geometry::periodic) {
-                    if (i < 0) i += Geometry::length;
-                    if (i >= Geometry::length) i -= Geometry::length;
-                    if constexpr (Geometry::length < 2) i = 0;
-                } else {
-                    while (static_cast<unsigned>(i) >= Geometry::count) {
-                        const auto side = i < 0 ? Side::Low : Side::High;
-                        if (!(walls & FlowFace::bit(axis, side))) {
-                            i = i < 0 ? 0 : Geometry::count - 1;
-                            break;
-                        }
-                        i = Geometry::mirror(i, side);
-                        if constexpr (vector) reflected ^= Geometry::bit;
+                while (static_cast<unsigned>(i) >= Geometry::count) {
+                    const auto side = i < 0 ? Side::Low : Side::High;
+                    if (!(walls & FlowFace::bit(axis, side))) {
+                        i = i < 0 ? 0 : Geometry::count - 1;
+                        break;
                     }
+                    i = Geometry::mirror(i, side);
+                    if constexpr (vector) reflected ^= Geometry::bit;
                 }
             };
             fold.template operator()<Axis::X>();
@@ -164,7 +147,7 @@ namespace pyro {
         template <Filter filter, Axis component, bool vector, typename View, typename Inspect>
         __device__ auto sample(View field, float3 point, const Inspect& inspect) const {
             constexpr auto n = View::Lattice::active_box.extent;
-            const auto p     = Sampler<filter, true>::template grid_to_index<typename View::Lattice>(point);
+            const auto p     = View::Lattice::Domain::template grid_to_index<View::Lattice::location>(point);
             const typename Sampler<filter, true>::Stencil stencil{p, n};
             if constexpr (std::is_null_pointer_v<Inspect>) {
                 if (stencil.interior(n)) return stencil.evaluate([&](int3 i) { return field.load(i); });
@@ -199,7 +182,7 @@ namespace pyro {
             if constexpr (velocity) {
                 const auto zero = [&]<Axis axis>() {
                     using Geometry = FieldAxis<Lattice, axis>;
-                    if constexpr (Geometry::on_grid && !Geometry::periodic && (std::same_as<T, float3> || component == axis)) {
+                    if constexpr (Geometry::on_grid && (std::same_as<T, float3> || component == axis)) {
                         const int i = Geometry::component(index);
                         if ((i == 0 && (walls & FlowFace::bit(axis, Side::Low))) || (i == Geometry::length && (walls & FlowFace::bit(axis, Side::High)))) {
                             if constexpr (std::same_as<T, float3>) Geometry::component(value) = 0.f;

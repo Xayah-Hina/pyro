@@ -28,8 +28,6 @@ target_sources(pyro_core PRIVATE
         core/types.cuh
         core/memory.cuh
         core/memory.cu
-        core/fft.cuh
-        core/fft.cu
         core/reduction.cuh
         core/timing.cuh
         grid/types.cuh
@@ -52,7 +50,6 @@ target_sources(pyro_core PRIVATE
         numerics/linear_solver.cuh
         numerics/helmholtz.cuh
         numerics/poisson.cuh
-        numerics/periodic_poisson.cuh
         numerics/relaxation.cuh
         numerics/mean.cuh
         numerics/krylov.cuh
@@ -78,7 +75,7 @@ target_sources(pyro_core PRIVATE
         fluid/state.cuh
         fluid/step.cuh
         fluid/diagnostics.cuh)
-target_link_libraries(pyro_core PUBLIC CUDA::cudart CUDA::cufft)
+target_link_libraries(pyro_core PUBLIC CUDA::cudart)
 
 add_library(pyro_solver STATIC
         solver/config.cuh
@@ -95,7 +92,6 @@ if (WIN32)
     )
     target_compile_definitions(pyro_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     configure_file("${CUDAToolkit_BIN_DIR}/x64/cudart64_${CUDAToolkit_VERSION_MAJOR}.dll" "${PROJECT_BINARY_DIR}" COPYONLY)
-    configure_file("${CUDAToolkit_BIN_DIR}/x64/cufft64_12.dll" "${PROJECT_BINARY_DIR}" COPYONLY)
 endif ()
 
 # ============================================================================
@@ -150,12 +146,11 @@ if (WIN32 AND PYRO_BUILD_APP)
     add_compute_shader(app_common app/shaders/volume.slang volume)
 
     add_executable(headless app/headless.cpp)
-    target_sources(headless PRIVATE FILE_SET CXX_MODULES FILES app/headless.ixx)
     target_link_libraries(headless PRIVATE app_common windowscodecs ole32)
 
     add_executable(editor WIN32 app/editor.cpp)
     add_compute_shader(editor app/shaders/hud.slang hud)
-    target_sources(editor PRIVATE FILE_SET CXX_MODULES FILES app/editor.ixx app/hud.ixx)
+    target_sources(editor PRIVATE FILE_SET CXX_MODULES FILES app/hud.ixx)
     target_compile_definitions(editor PRIVATE UNICODE _UNICODE)
     target_link_libraries(editor PRIVATE app_common user32 dwrite dwmapi gdi32)
     target_link_options(editor PRIVATE /ENTRY:wmainCRTStartup)

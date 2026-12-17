@@ -58,14 +58,14 @@ namespace pyro {
         static constexpr float3 offset{(location_bits<site> & 1) ? 0.f : .5f, (location_bits<site> & 2) ? 0.f : .5f, (location_bits<site> & 4) ? 0.f : .5f};
 
         template <Location site>
-        __host__ __device__ static constexpr int3 extent(PeriodicAxes periodic) {
-            const int bits = location_bits<site> & ~static_cast<int>(periodic);
+        __host__ __device__ static constexpr int3 extent() {
+            const int bits = location_bits<site>;
             return {resolution.x + (bits & 1), resolution.y + ((bits >> 1) & 1), resolution.z + ((bits >> 2) & 1)};
         }
 
         template <Location site>
-        __host__ __device__ static constexpr IndexBox index_box(PeriodicAxes periodic) {
-            return {{}, extent<site>(periodic)};
+        __host__ __device__ static constexpr IndexBox index_box() {
+            return {{}, extent<site>()};
         }
 
         __host__ __device__ static constexpr float3 world_to_grid(float3 position) {

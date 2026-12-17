@@ -10,7 +10,7 @@ namespace pyro {
         const void* data;
         cudaSurfaceObject_t surface;
         int row_stride, slice_stride;
-        int3 lower, extent;
+        int3 lower;
         Location site;
         Precision precision;
         Storage storage;

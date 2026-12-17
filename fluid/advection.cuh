@@ -1,7 +1,8 @@
 #ifndef PYRO_FLUID_ADVECTION_CUH
 #define PYRO_FLUID_ADVECTION_CUH
-#include "types.cuh"
+#include "../numerics/transfer.cuh"
 #include "advection_boundary.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
@@ -16,17 +17,14 @@ namespace pyro {
     template <TrajectoryTexture Field>
     struct TextureSource {
         using FieldType = Field;
-        using Sampler   = TextureSampler<Field, Field::periodic == PeriodicAxes::XYZ ? TextureAddress::Wrap : TextureAddress::Ghost>;
+        using Sampler   = TextureSampler<Field>;
         typename Field::ReadView field;
         std::conditional_t<Sampler::planar, cuda::std::array<cudaTextureObject_t, 3>, cudaTextureObject_t> textures;
     };
 
     namespace detail {
-        template <typename Read, typename Write, Filter filter, PeriodicAxes axes>
-        concept TransportPair = SameGrid<Read, Write> && WritableField<Write> && (Read::FieldType::periodic == axes) && std::same_as<typename Read::FieldType::Value, typename Write::FieldType::Value> && (std::same_as<Read, typename Read::FieldType::ReadView> || (filter == Filter::Trilinear && std::same_as<Read, TextureSource<typename Read::FieldType>>) );
-
         template <typename Read, typename Write, Filter filter, typename Rules, typename Values>
-        concept BoundedPair = (Rules::periodic != PeriodicAxes::XYZ) && TransportPair<Read, Write, filter, Rules::periodic> && std::same_as<Rules, AdvectionBoundary<Rules::periodic, Rules::transports_velocity>> && (!Rules::transports_velocity || std::same_as<typename Read::FieldType::Value, float3>) && (std::same_as<Values, BoundaryValues<typename Read::FieldType::Value>> || std::same_as<Values, AdvectionValues<typename Read::FieldType::Value>>);
+        concept TransportPair = SameGrid<Read, Write> && WritableField<Write> && std::same_as<typename Read::FieldType::Value, typename Write::FieldType::Value> && (std::same_as<Read, typename Read::FieldType::ReadView> || (filter == Filter::Trilinear && std::same_as<Read, TextureSource<typename Read::FieldType>>) ) && std::same_as<Rules, AdvectionBoundary<Rules::transports_velocity>> && (!Rules::transports_velocity || std::same_as<typename Read::FieldType::Value, float3>) && (std::same_as<Values, BoundaryValues<typename Read::FieldType::Value>> || std::same_as<Values, AdvectionValues<typename Read::FieldType::Value>>);
 
         template <typename Lattice>
         concept LinearPrediction = (Lattice::layout != Storage::Array) && (std::same_as<typename Lattice::Format, FP32> || std::same_as<typename Lattice::Format, FP32x2> || std::same_as<typename Lattice::Format, FP32x4>);
@@ -39,12 +37,8 @@ namespace pyro {
 
             template <TraceDirection direction, Location site, typename Rules>
             __device__ auto at(int3 index, const Rules& rules) const {
-                const auto trace = [&](const auto&... bc) {
-                    if constexpr (sizeof...(Frames) == 1) return Trace::template trace_at<direction, site, filter>(index, dt, bc..., cuda::std::get<0>(frames));
-                    else return Trace::template trace_at<direction, site, filter>(index, dt, bc..., cuda::std::get<0>(frames), cuda::std::get<1>(frames));
-                };
-                if constexpr (std::is_null_pointer_v<Rules>) return TraceResult{trace(), 0.f};
-                else return trace(rules);
+                if constexpr (sizeof...(Frames) == 1) return Trace::template trace_at<direction, site, filter>(index, dt, rules, cuda::std::get<0>(frames));
+                else return Trace::template trace_at<direction, site, filter>(index, dt, rules, cuda::std::get<0>(frames), cuda::std::get<1>(frames));
             }
         };
 
@@ -54,26 +48,16 @@ namespace pyro {
             cuda::std::tuple<Maps...> maps;
 
             template <TraceDirection direction, Location site, typename Rules>
-            __device__ auto at(int3 index, const Rules& rules) const {
+            __device__ auto at(int3 index, const Rules&) const {
                 const auto& view = []<typename Group>(const Group& group) -> const auto& {
-                    if constexpr (requires { typename Group::Lattice; } || requires { typename Group::value_type; }) return group;
+                    if constexpr (requires { typename Group::Lattice; }) return group;
                     else if constexpr (site == Location::FaceX || site == Location::EdgeX) return cuda::std::get<0>(group);
                     else if constexpr (site == Location::FaceY || site == Location::EdgeY) return cuda::std::get<1>(group);
                     else return cuda::std::get<2>(group);
                 }(cuda::std::get<direction == TraceDirection::Backward ? 0 : 1>(maps));
                 using View = std::remove_cvref_t<decltype(view)>;
-                if constexpr (!std::is_null_pointer_v<Rules>) {
-                    static_assert(EventMap<View, Domain, Rules::periodic, false> && View::Lattice::location == site);
-                    return TraceResult::unpack<Domain, direction>(view.load(index));
-                } else if constexpr (requires { typename View::value_type; }) {
-                    static_assert(TraceMap<View, Domain, false>);
-                    static_assert(View::value_type::Lattice::location == site);
-                    return TraceResult{{view[0].load(index), view[1].load(index), view[2].load(index)}, 0.f};
-                } else {
-                    static_assert(TraceMap<View, Domain, false> && View::Lattice::location == site);
-                    const auto p = view.load(index);
-                    return TraceResult{{p.x, p.y, p.z}, 0.f};
-                }
+                static_assert(EventMap<View, Domain, false> && View::Lattice::location == site);
+                return TraceResult::unpack<Domain, direction>(view.load(index));
             }
         };
 
@@ -110,8 +94,8 @@ namespace pyro {
 
         enum struct AdvectionPass : unsigned char { Predict, Reverse, Finish };
 
-        template <typename Scheme, AdvectionPass pass, Axis axis, bool record, typename Write, typename Paths, typename... Inputs>
-        __global__ void advect_field(Write dst, Paths paths, Inputs... inputs) {
+        template <typename Scheme, AdvectionPass pass, Axis axis, bool record, typename Write, typename Paths, typename Rules, typename Values, typename Read, typename Intermediate, typename Error>
+        __global__ void advect_field(Write dst, Paths paths, Rules rules, Values values, unsigned* prediction, unsigned* correction, Read src, Intermediate intermediate, Error error) {
             constexpr auto n     = Write::Lattice::active_box.extent;
             constexpr auto block = Block3D<32, 4, 2>::threads;
             const int3 index     = Block3D<32, 4, 2>::index();
@@ -119,27 +103,19 @@ namespace pyro {
                 if (index.y >= n.y) return;
             if constexpr (n.z % block.z != 0)
                 if (index.z >= n.z) return;
-            const auto apply = [&](const auto& rules, const auto& values, unsigned* prediction, unsigned* correction, const auto&... fields) {
-                bool valid = n.x % block.x == 0 || index.x < n.x;
-                if (valid) {
-                    auto value = [&] {
-                        if constexpr (pass == AdvectionPass::Predict) return Scheme::template at<pass, axis, Write>(index, paths, rules, values, prediction, correction, valid, fields..., nullptr, nullptr);
-                        else if constexpr (pass == AdvectionPass::Reverse) return Scheme::template at<pass, axis, Write>(index, paths, rules, values, prediction, correction, valid, fields..., nullptr);
-                        else return Scheme::template at<pass, axis, Write>(index, paths, rules, values, prediction, correction, valid, fields...);
-                    }();
-                    if constexpr (Write::FieldType::periodic != PeriodicAxes::XYZ) value = rules.template constrain<axis, typename Write::Lattice>(index, value);
-                    dst.store(index, value);
+            bool valid = n.x % block.x == 0 || index.x < n.x;
+            if (valid) {
+                auto value = Scheme::template at<pass, axis, Write>(index, paths, rules, values, prediction, correction, valid, src, intermediate, error);
+                value      = rules.template constrain<axis, typename Write::Lattice>(index, value);
+                dst.store(index, value);
+            }
+            if constexpr (record) {
+                const unsigned bits = __ballot_sync(0xffffffffu, valid);
+                if (!threadIdx.x) {
+                    auto* output                                             = pass == AdvectionPass::Predict ? prediction : correction;
+                    output[Validity<typename Write::FieldType>::word(index)] = bits;
                 }
-                if constexpr (record) {
-                    const unsigned bits = __ballot_sync(0xffffffffu, valid);
-                    if (!threadIdx.x) {
-                        auto* output                                             = pass == AdvectionPass::Predict ? prediction : correction;
-                        output[Validity<typename Write::FieldType>::word(index)] = bits;
-                    }
-                }
-            };
-            if constexpr (Write::FieldType::periodic == PeriodicAxes::XYZ) apply(nullptr, nullptr, nullptr, nullptr, inputs...);
-            else apply(inputs...);
+            }
         }
     }
 
@@ -148,10 +124,9 @@ namespace pyro {
     struct AdvectionWorkspace {
         using Format = std::conditional_t<std::same_as<typename Source::Value, float2>, FP32x2, std::conditional_t<std::same_as<typename Source::Value, float4>, FP32x4, FP32>>;
 
-        static constexpr bool split    = std::is_void_v<typename Source::ReadView::Lattice> && std::is_void_v<typename Target::ReadView::Lattice>;
-        static constexpr bool periodic = Source::periodic == PeriodicAxes::XYZ;
-        static constexpr bool predict  = method != AdvectionMethod::SemiLagrangian;
-        static constexpr bool correct  = predict && (method == AdvectionMethod::BFECC || !detail::same_site<Source, Target>);
+        static constexpr bool split   = std::is_void_v<typename Source::ReadView::Lattice> && std::is_void_v<typename Target::ReadView::Lattice>;
+        static constexpr bool predict = method != AdvectionMethod::SemiLagrangian;
+        static constexpr bool correct = predict && (method == AdvectionMethod::BFECC || !detail::same_site<Source, Target>);
 
         template <typename Layout, bool mask>
         static constexpr std::size_t count() {
@@ -161,8 +136,8 @@ namespace pyro {
 
         static constexpr std::size_t prediction_count = predict && !reuse_target ? count<Target, false>() : 0;
         static constexpr std::size_t elements         = prediction_count + (correct ? count<Source, false>() : 0);
-        static constexpr std::size_t prediction_words = predict && !periodic ? count<Target, true>() : 0;
-        static constexpr std::size_t correction_words = correct && !periodic ? count<Source, true>() : 0;
+        static constexpr std::size_t prediction_words = predict ? count<Target, true>() : 0;
+        static constexpr std::size_t correction_words = correct ? count<Source, true>() : 0;
         static constexpr std::size_t alignment        = std::max(alignof(typename Format::Element), alignof(unsigned));
         static constexpr std::size_t byte_count       = elements * sizeof(typename Format::Element) + (prediction_words + correction_words) * sizeof(unsigned);
 
@@ -176,12 +151,12 @@ namespace pyro {
         auto view(std::size_t offset) const {
             auto base = data + offset;
             if constexpr (std::same_as<typename Source::Value, float3> && !split) {
-                using Temp       = VectorField<typename Source::Domain, FP32, Layout::vector_layout, Storage::Linear, Source::periodic, NoGhost>;
+                using Temp       = VectorField<typename Source::Domain, FP32, Layout::vector_layout, Storage::Linear, NoGhost>;
                 constexpr auto x = Temp::X::active_box.size();
                 constexpr auto y = Temp::Y::active_box.size();
                 return typename Temp::WriteView{{{base}}, {{base + x}}, {{base + x + y}}};
             } else {
-                return typename Field<typename Source::Domain, Format, Layout::location, Storage::Linear, Source::periodic, NoGhost>::WriteView{{base}};
+                return typename Field<typename Source::Domain, Format, Layout::location, Storage::Linear, NoGhost>::WriteView{{base}};
             }
         }
     };
@@ -193,14 +168,6 @@ namespace pyro {
 
         template <typename Source, typename Target, bool reuse_target>
         using Workspace = AdvectionWorkspace<method, Source, Target, reuse_target>;
-
-        template <typename Read>
-        __device__ static auto sample(Read src, float3 point) {
-            if constexpr (requires { src.textures; }) {
-                static_assert(value_filter == Filter::Trilinear);
-                return Read::Sampler::sample(src.textures, point);
-            } else return Sampler<value_filter, true>::sample_periodic(src, point);
-        }
 
         template <Axis axis, bool use_linear, typename Read, typename T, typename Rules>
         __device__ static T limit(Read src, float3 point, T candidate, const Rules& rules) {
@@ -234,7 +201,7 @@ namespace pyro {
 
         template <Axis component, typename Read, typename Rules>
         __device__ static auto sample(Read src, float3 point, const Rules& rules) {
-            if constexpr (std::is_null_pointer_v<Rules> || requires { src.textures; }) return sample(src, point);
+            if constexpr (requires { src.textures; }) return Read::Sampler::sample(src.textures, point);
             else if constexpr (std::is_void_v<typename Read::Lattice>) {
                 return float3{rules.template sample<value_filter, Axis::X, Rules::transports_velocity>(src.x, point, nullptr), rules.template sample<value_filter, Axis::Y, Rules::transports_velocity>(src.y, point, nullptr), rules.template sample<value_filter, Axis::Z, Rules::transports_velocity>(src.z, point, nullptr)};
             } else return rules.template sample<value_filter, component, Rules::transports_velocity>(src, point, nullptr);
@@ -242,11 +209,10 @@ namespace pyro {
 
         template <detail::AdvectionPass pass, Axis axis, typename Write, typename Paths, typename Rules, typename Values, typename Read, typename Intermediate, typename Error>
         __device__ static auto at(int3 index, const Paths& paths, const Rules& rules, const Values& values, const unsigned* prediction, const unsigned* correction, bool& valid, Read src, Intermediate intermediate, Error error) {
-            using Value             = typename Write::FieldType::Value;
-            constexpr auto site     = Write::Lattice::location;
-            constexpr bool periodic = std::is_null_pointer_v<Rules>;
-            constexpr int channels  = sizeof(Value) / sizeof(float);
-            const auto select       = [](auto result) {
+            using Value            = typename Write::FieldType::Value;
+            constexpr auto site    = Write::Lattice::location;
+            constexpr int channels = sizeof(Value) / sizeof(float);
+            const auto select      = [](auto result) {
                 if constexpr (std::same_as<decltype(result), Value>) return result;
                 else return FieldAxis<typename Write::Lattice, axis>::component(result);
             };
@@ -267,12 +233,10 @@ namespace pyro {
 
             if constexpr (pass == detail::AdvectionPass::Predict) {
                 const auto trace = paths.template at<TraceDirection::Backward, site>(index, rules);
-                if constexpr (!periodic) {
-                    valid = trace.event == TraceEvent::Interior;
-                    if (trace.event == TraceEvent::Inflow) {
-                        if constexpr (requires { values.current; }) return select(values.at(trace.axis, trace.side, trace.time));
-                        else return select(values.at(trace.axis, trace.side));
-                    }
+                valid            = trace.event == TraceEvent::Interior;
+                if (trace.event == TraceEvent::Inflow) {
+                    if constexpr (requires { values.current; }) return select(values.at(trace.axis, trace.side, trace.time));
+                    else return select(values.at(trace.axis, trace.side));
                 }
 
                 if constexpr (!corrected && limiter != Limiter::None && value_filter == Filter::Trilinear && !requires { src.textures; }) {
@@ -285,16 +249,13 @@ namespace pyro {
                 }
             } else if constexpr (pass == detail::AdvectionPass::Reverse) {
                 constexpr bool same = method == AdvectionMethod::MacCormack && detail::same_site<typename Read::FieldType, typename Intermediate::FieldType>;
-                if constexpr (!periodic && same)
+                if constexpr (same)
                     if (!detail::Validity<typename Write::FieldType>::test(prediction, index)) return intermediate.load(index);
                 const auto trace = paths.template at<TraceDirection::Forward, site>(index, rules);
                 const auto back  = [&] {
-                    if constexpr (periodic) return select(sample(intermediate, trace.point));
-                    else {
-                        valid = trace.event == TraceEvent::Interior;
-                        if (!valid) return Value{};
-                        return select(read_valid.template operator()<false>(intermediate, trace.point, prediction, rules));
-                    }
+                    valid = trace.event == TraceEvent::Interior;
+                    if (!valid) return Value{};
+                    return select(read_valid.template operator()<false>(intermediate, trace.point, prediction, rules));
                 }();
 
                 const auto original = [&] {
@@ -322,24 +283,13 @@ namespace pyro {
                     else return limit<axis, false>(src, paths.template at<TraceDirection::Backward, site>(index, rules).point, value, rules);
                 } else return cuda::std::bit_cast<Value>(delta);
             } else {
-                if constexpr (!periodic)
-                    if (!detail::Validity<typename Write::FieldType>::test(prediction, index)) return intermediate.load(index);
+                if (!detail::Validity<typename Write::FieldType>::test(prediction, index)) return intermediate.load(index);
                 if constexpr (method == AdvectionMethod::BFECC) {
                     const auto point = paths.template at<TraceDirection::Backward, site>(index, rules).point;
-                    if constexpr (periodic) return limit<axis, false>(src, point, select(sample(error, point)), nullptr);
-                    else {
-                        const auto value = select(read_valid.template operator()<false>(error, point, correction, rules));
-                        return limit<axis, false>(src, point, valid ? value : intermediate.load(index), rules);
-                    }
+                    const auto value = select(read_valid.template operator()<false>(error, point, correction, rules));
+                    return limit<axis, false>(src, point, valid ? value : intermediate.load(index), rules);
                 } else {
-                    const auto delta = [&] {
-                        if constexpr (!periodic) return read_valid.template operator()<true>(error, {}, correction, rules);
-                        else if constexpr (std::is_void_v<typename Error::Lattice>) {
-                            const cuda::std::array<Boundary<float>, 3> periodic_rules{};
-                            const cuda::std::array<BoundaryValues<float>, 3> zero{};
-                            return Transfer<transfer_order>::template at<site>(error, index, periodic_rules, zero);
-                        } else return Transfer<transfer_order>::template at<site>(error, index, Boundary<Value>{}, BoundaryValues<Value>{});
-                    }();
+                    const auto delta = read_valid.template operator()<true>(error, {}, correction, rules);
 
                     const auto offset = cuda::std::bit_cast<cuda::std::array<float, channels>>(delta);
                     auto result       = cuda::std::bit_cast<cuda::std::array<float, channels>>(intermediate.load(index));
@@ -354,85 +304,43 @@ namespace pyro {
             }
         }
 
-        template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Frame>
-            requires (method == AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, PeriodicAxes::XYZ>
-        static void apply(Read src, Write dst, Frame velocity, float dt, cuda::stream_ref stream) {
-            const detail::FusedTrace<Trace, velocity_filter, Frame> paths{dt, {velocity}};
-            launch<detail::AdvectionPass::Predict, Axis::X, false>(dst, paths, stream, nullptr, nullptr, nullptr, nullptr, src, nullptr, nullptr);
-        }
-
-        template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Current, typename Next>
-            requires (method == AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, PeriodicAxes::XYZ>
-        static void apply(Read src, Write dst, Current current, Next next, float dt, cuda::stream_ref stream) {
-            const detail::FusedTrace<Trace, velocity_filter, Current, Next> paths{dt, {current, next}};
-            launch<detail::AdvectionPass::Predict, Axis::X, false>(dst, paths, stream, nullptr, nullptr, nullptr, nullptr, src, nullptr, nullptr);
-        }
-
-        template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Frame, bool reuse>
-            requires (method != AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, PeriodicAxes::XYZ>
-        static void apply(Read src, Write dst, Frame velocity, Workspace<typename Read::FieldType, typename Write::FieldType, reuse>& work, float dt, cuda::stream_ref stream) {
-            const detail::FusedTrace<Trace, velocity_filter, Frame> paths{dt, {velocity}};
-            correct(src, dst, paths, nullptr, nullptr, work, stream);
-        }
-
-        template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Current, typename Next, bool reuse>
-            requires (method != AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, PeriodicAxes::XYZ>
-        static void apply(Read src, Write dst, Current current, Next next, Workspace<typename Read::FieldType, typename Write::FieldType, reuse>& work, float dt, cuda::stream_ref stream) {
-            const detail::FusedTrace<Trace, velocity_filter, Current, Next> paths{dt, {current, next}};
-            correct(src, dst, paths, nullptr, nullptr, work, stream);
-        }
-
-        template <typename Read, typename Write, typename Backward>
-            requires (method == AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, PeriodicAxes::XYZ>
-        static void apply_mapped(Read src, Write dst, Backward backward, cuda::stream_ref stream) {
-            const detail::MappedTrace<typename Write::FieldType::Domain, Backward> paths{{backward}};
-            launch<detail::AdvectionPass::Predict, Axis::X, false>(dst, paths, stream, nullptr, nullptr, nullptr, nullptr, src, nullptr, nullptr);
-        }
-
-        template <typename Read, typename Write, typename Backward, typename Forward, bool reuse>
-            requires (method != AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, PeriodicAxes::XYZ>
-        static void apply_mapped(Read src, Write dst, Backward backward, Forward forward, Workspace<typename Read::FieldType, typename Write::FieldType, reuse>& work, cuda::stream_ref stream) {
-            const detail::MappedTrace<typename Write::FieldType::Domain, Backward, Forward> paths{{backward, forward}};
-            correct(src, dst, paths, nullptr, nullptr, work, stream);
-        }
-
         template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Frame, typename Rules, typename Values>
-            requires (method == AdvectionMethod::SemiLagrangian) && detail::BoundedPair<Read, Write, value_filter, Rules, Values>
+            requires (method == AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, Rules, Values>
         static void apply(Read src, Write dst, Frame velocity, const Rules& rules, const Values& values, float dt, cuda::stream_ref stream) {
             const detail::FusedTrace<Trace, velocity_filter, Frame> paths{dt, {velocity}};
             launch<detail::AdvectionPass::Predict, Axis::X, false>(dst, paths, stream, rules, values, nullptr, nullptr, src, nullptr, nullptr);
         }
 
         template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Current, typename Next, typename Rules, typename Values>
-            requires (method == AdvectionMethod::SemiLagrangian) && detail::BoundedPair<Read, Write, value_filter, Rules, Values>
+            requires (method == AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, Rules, Values>
         static void apply(Read src, Write dst, Current current, Next next, const Rules& rules, const Values& values, float dt, cuda::stream_ref stream) {
             const detail::FusedTrace<Trace, velocity_filter, Current, Next> paths{dt, {current, next}};
             launch<detail::AdvectionPass::Predict, Axis::X, false>(dst, paths, stream, rules, values, nullptr, nullptr, src, nullptr, nullptr);
         }
 
         template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Frame, bool reuse, typename Rules, typename Values>
-            requires (method != AdvectionMethod::SemiLagrangian) && detail::BoundedPair<Read, Write, value_filter, Rules, Values>
+            requires (method != AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, Rules, Values>
         static void apply(Read src, Write dst, Frame velocity, const Rules& rules, const Values& values, Workspace<typename Read::FieldType, typename Write::FieldType, reuse>& work, float dt, cuda::stream_ref stream) {
             const detail::FusedTrace<Trace, velocity_filter, Frame> paths{dt, {velocity}};
             correct(src, dst, paths, rules, values, work, stream);
         }
 
         template <typename Trace, Filter velocity_filter, typename Read, typename Write, typename Current, typename Next, bool reuse, typename Rules, typename Values>
-            requires (method != AdvectionMethod::SemiLagrangian) && detail::BoundedPair<Read, Write, value_filter, Rules, Values>
+            requires (method != AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, Rules, Values>
         static void apply(Read src, Write dst, Current current, Next next, const Rules& rules, const Values& values, Workspace<typename Read::FieldType, typename Write::FieldType, reuse>& work, float dt, cuda::stream_ref stream) {
             const detail::FusedTrace<Trace, velocity_filter, Current, Next> paths{dt, {current, next}};
             correct(src, dst, paths, rules, values, work, stream);
         }
 
         template <typename Read, typename Write, typename Backward, typename Rules, typename Values>
-            requires (method == AdvectionMethod::SemiLagrangian) && detail::BoundedPair<Read, Write, value_filter, Rules, Values>
+            requires (method == AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, Rules, Values>
         static void apply_mapped(Read src, Write dst, Backward backward, const Rules& rules, const Values& values, cuda::stream_ref stream) {
             const detail::MappedTrace<typename Write::FieldType::Domain, Backward> paths{{backward}};
             launch<detail::AdvectionPass::Predict, Axis::X, false>(dst, paths, stream, rules, values, nullptr, nullptr, src, nullptr, nullptr);
         }
 
         template <typename Read, typename Write, typename Backward, typename Forward, bool reuse, typename Rules, typename Values>
-            requires (method != AdvectionMethod::SemiLagrangian) && detail::BoundedPair<Read, Write, value_filter, Rules, Values>
+            requires (method != AdvectionMethod::SemiLagrangian) && detail::TransportPair<Read, Write, value_filter, Rules, Values>
         static void apply_mapped(Read src, Write dst, Backward backward, Forward forward, const Rules& rules, const Values& values, Workspace<typename Read::FieldType, typename Write::FieldType, reuse>& work, cuda::stream_ref stream) {
             const detail::MappedTrace<typename Write::FieldType::Domain, Backward, Forward> paths{{backward, forward}};
             correct(src, dst, paths, rules, values, work, stream);
@@ -456,34 +364,23 @@ namespace pyro {
         template <detail::AdvectionPass pass, Axis component_axis, bool store_correction, typename Write, typename Paths, typename Rules, typename Values, typename Read, typename Intermediate, typename Error>
         static void launch(Write dst, const Paths& paths, cuda::stream_ref stream, const Rules& rules, const Values& values, unsigned* prediction, unsigned* correction, Read src, Intermediate intermediate, Error error) {
             static_assert(std::same_as<typename Paths::Domain, typename Write::FieldType::Domain>);
-            constexpr bool periodic = std::is_null_pointer_v<Rules>;
-            constexpr bool record   = !periodic && corrected && (pass == detail::AdvectionPass::Predict || (pass == detail::AdvectionPass::Reverse && store_correction));
-            using Scheme            = std::conditional_t<periodic && pass == detail::AdvectionPass::Predict && corrected, Advection<AdvectionMethod::SemiLagrangian, value_filter, Limiter::None, 2>, Advection>;
-            const auto plane        = [&]<Axis a>(auto target, auto source, auto temp, auto delta) {
+            constexpr bool record = corrected && (pass == detail::AdvectionPass::Predict || (pass == detail::AdvectionPass::Reverse && store_correction));
+            const auto plane      = [&]<Axis a>(auto target, auto source, auto temp, auto delta) {
                 constexpr auto n      = decltype(target)::Lattice::active_box.extent;
                 constexpr auto block  = Block3D<32, 4, 2>::threads;
                 constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
-                const auto dispatch   = [&](const auto&... fields) {
-                    if constexpr (periodic) {
-                        detail::advect_field<Scheme, pass, a, false><<<blocks, block, 0, stream.get()>>>(target, paths, fields...);
+                auto* p               = prediction;
+                auto* c               = correction;
+                if constexpr (corrected && std::is_void_v<typename Write::Lattice>) {
+                    if constexpr (pass == detail::AdvectionPass::Reverse) {
+                        p += detail::Validity<typename Intermediate::FieldType>::template offset<a>;
+                        if constexpr (store_correction) c += detail::Validity<typename Write::FieldType>::template offset<a>;
                     } else {
-                        auto* p = prediction;
-                        auto* c = correction;
-                        if constexpr (corrected && std::is_void_v<typename Write::Lattice>) {
-                            if constexpr (pass == detail::AdvectionPass::Reverse) {
-                                p += detail::Validity<typename Intermediate::FieldType>::template offset<a>;
-                                c += detail::Validity<typename Write::FieldType>::template offset<a>;
-                            } else {
-                                p += detail::Validity<typename Write::FieldType>::template offset<a>;
-                                if constexpr (pass == detail::AdvectionPass::Finish) c += detail::Validity<typename Error::FieldType>::template offset<a>;
-                            }
-                        }
-                        detail::advect_field<Scheme, pass, a, record><<<blocks, block, 0, stream.get()>>>(target, paths, rules, values, p, c, fields...);
+                        p += detail::Validity<typename Write::FieldType>::template offset<a>;
+                        if constexpr (pass == detail::AdvectionPass::Finish) c += detail::Validity<typename Error::FieldType>::template offset<a>;
                     }
-                };
-                if constexpr (pass == detail::AdvectionPass::Predict) dispatch(source);
-                else if constexpr (pass == detail::AdvectionPass::Reverse) dispatch(source, temp);
-                else dispatch(source, temp, delta);
+                }
+                detail::advect_field<Advection, pass, a, record><<<blocks, block, 0, stream.get()>>>(target, paths, rules, values, p, c, source, temp, delta);
             };
             if constexpr (std::is_void_v<typename Write::Lattice>) {
                 const auto submit = [&]<Axis a>() { plane.template operator()<a>(component<a>(dst), component<a>(src), component<a>(intermediate), component<a>(error)); };
@@ -495,13 +392,9 @@ namespace pyro {
 
         template <typename Read, typename Write, typename Paths, typename Rules, typename Values, bool reuse>
         static void correct(Read src, Write dst, const Paths& paths, const Rules& rules, const Values& values, Workspace<typename Read::FieldType, typename Write::FieldType, reuse>& work, cuda::stream_ref stream) {
-            using Work  = std::remove_reference_t<decltype(work)>;
-            unsigned* p = nullptr;
-            unsigned* c = nullptr;
-            if constexpr (!Work::periodic) {
-                p = reinterpret_cast<unsigned*>(work.data + Work::elements);
-                if constexpr (Work::correct) c = p + Work::prediction_words;
-            }
+            using Work           = std::remove_reference_t<decltype(work)>;
+            auto* p              = reinterpret_cast<unsigned*>(work.data + Work::elements);
+            auto* c              = Work::correct ? p + Work::prediction_words : nullptr;
             const auto transport = [&]<Axis axis, typename Source, typename Target>(Source source, Target target) {
                 const auto prediction = [&] {
                     if constexpr (reuse) return target;

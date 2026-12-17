@@ -14,9 +14,9 @@ namespace pyro {
     namespace detail {
         template <VorticityStorage storage, typename Faces>
         struct ConfinementField {
-            static constexpr auto axes   = Faces::FieldType::periodic;
+
             static constexpr bool cached = storage == VorticityStorage::Cached;
-            using Cell                   = Field<typename Faces::FieldType::Domain, std::conditional_t<cached, FP32x4, FP32>, Location::Cell, Storage::Linear, axes, NoGhost>;
+            using Cell                   = Field<typename Faces::FieldType::Domain, std::conditional_t<cached, FP32x4, FP32>, Location::Cell, Storage::Linear, NoGhost>;
 
             Faces velocity;
             typename Cell::WriteView data;
@@ -28,26 +28,21 @@ namespace pyro {
             template <Axis axis>
             __device__ static int3 cell(int3 p) {
                 int& i = FieldAxis<Cell, axis>::component(p);
-                if constexpr (FieldAxis<Cell, axis>::periodic) i = i < 0 ? FieldAxis<Cell, axis>::length - 1 : i == FieldAxis<Cell, axis>::length ? 0 : i;
-                else i = min(max(i, 0), FieldAxis<Cell, axis>::length - 1);
+                i      = min(max(i, 0), FieldAxis<Cell, axis>::length - 1);
                 return p;
             }
 
             __device__ float3 curl(int3 index) const {
-                const auto slope = [&]<Axis axis, Axis component>(auto face) {
+                const auto slope = [&]<Axis axis>(auto face) {
                     return Difference<2>::template first<Placement::Collocated, false>(
                         [&](int delta) {
                             int3 p = index;
                             FieldAxis<Cell, axis>::component(p) += delta;
-                            return Transfer<2>::template stencil<decltype(face)::Lattice::location, Location::Cell>(cell<axis>(p), [&](int3 q) {
-                                if constexpr (FieldAxis<Cell, component>::periodic)
-                                    if (FieldAxis<Cell, component>::component(q) == FieldAxis<Cell, component>::length) FieldAxis<Cell, component>::component(q) = 0;
-                                return face.load(q);
-                            });
+                            return Transfer<2>::template stencil<decltype(face)::Lattice::location, Location::Cell>(cell<axis>(p), [&](int3 q) { return face.load(q); });
                         },
                         1.f / FieldAxis<Cell, axis>::spacing);
                 };
-                return {slope.template operator()<Axis::Y, Axis::Z>(velocity.z) - slope.template operator()<Axis::Z, Axis::Y>(velocity.y), slope.template operator()<Axis::Z, Axis::X>(velocity.x) - slope.template operator()<Axis::X, Axis::Z>(velocity.z), slope.template operator()<Axis::X, Axis::Y>(velocity.y) - slope.template operator()<Axis::Y, Axis::X>(velocity.x)};
+                return {slope.template operator()<Axis::Y>(velocity.z) - slope.template operator()<Axis::Z>(velocity.y), slope.template operator()<Axis::Z>(velocity.x) - slope.template operator()<Axis::X>(velocity.z), slope.template operator()<Axis::X>(velocity.y) - slope.template operator()<Axis::Y>(velocity.x)};
             }
 
             __device__ float3 acceleration(int3 index) const {

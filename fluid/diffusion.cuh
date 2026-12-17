@@ -1,12 +1,12 @@
 #ifndef PYRO_FLUID_DIFFUSION_CUH
 #define PYRO_FLUID_DIFFUSION_CUH
-#include "types.cuh"
 #include "../grid/control_volume.cuh"
 #include "../grid/vector_field.cuh"
 #include "../numerics/helmholtz.cuh"
 #include "../numerics/krylov.cuh"
 #include "flow_boundary.cuh"
 #include "integration.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -51,7 +51,7 @@ namespace pyro {
         }
     };
 
-    template <DiffusionMethod method, int order, KrylovMethod solver, typename Precision>
+    template <DiffusionMethod method, KrylovMethod solver, typename Precision>
         requires (solver != KrylovMethod::MGPCG)
     struct Diffusion {
         using Report = SolveReport<Precision>;
@@ -63,7 +63,7 @@ namespace pyro {
         template <typename Lattice>
         struct Workspace {
             using Volume    = ControlVolume<Lattice>;
-            using Solver    = Krylov<typename Lattice::Domain, Lattice::periodic, Precision, 256, 4096, Lattice::location>;
+            using Solver    = Krylov<typename Lattice::Domain, Precision, 256, 4096, Lattice::location>;
             using Reduction = TransformReduce<Volume::count, 256, 4096>;
 
             static constexpr std::size_t alignment       = Solver::Workspace::alignment;
@@ -96,7 +96,7 @@ namespace pyro {
         __device__ float spatial_rate(Read src, int3 p, float time) const
             requires (!implicit)
         {
-            const Helmholtz<typename Read::Lattice, order> op{boundary.conditions};
+            const Helmholtz<typename Read::Lattice> op{boundary.conditions};
             const auto a = op.template row<Read, false>(src, p, boundary.start);
             if (a.fixed) return 0.f;
             const float b = op.template row<std::nullptr_t, false>(nullptr, p, boundary.end).load;
@@ -106,7 +106,7 @@ namespace pyro {
         template <typename Lattice>
         float explicit_rate() const {
             if constexpr (implicit) return 0.f;
-            else return Helmholtz<Lattice, order>{boundary.conditions}.explicit_rate(coefficient);
+            else return Helmholtz<Lattice>{boundary.conditions}.explicit_rate(coefficient);
         }
 
         template <typename Read, typename Write>
@@ -120,7 +120,7 @@ namespace pyro {
         void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, Iterations budget, Report* report, float from, float to, Balance exchange) const {
             using Work        = Workspace<typename Read::Lattice>;
             const float scale = coefficient * dt;
-            const Helmholtz<typename Read::Lattice, order> matrix{boundary.conditions, theta * scale};
+            const Helmholtz<typename Read::Lattice> matrix{boundary.conditions, theta * scale};
             const Solution<typename Read::Lattice> rhs{reinterpret_cast<float*>(scratch)};
             float* inverse = nullptr;
             if constexpr (cached) inverse = reinterpret_cast<float*>(scratch + Work::inverse_offset);
@@ -186,19 +186,17 @@ namespace pyro {
                 const double q      = old.load(p);
                 sum.mass += q * volume;
                 const auto direction = [&]<Axis axis>(double& low, double& high) {
-                    using Geometry = FieldAxis<typename Read::Lattice, axis>;
-                    if constexpr (!Geometry::periodic) {
-                        const auto flux = [&](Side side) {
-                            const auto rule    = boundary.conditions.at(axis, side);
-                            const auto a       = rule.affine(.5f * Geometry::spacing, boundary.start.at(axis, side));
-                            const auto b       = rule.affine(.5f * Geometry::spacing, boundary.end.at(axis, side));
-                            const double left  = (1. - a.scale) * q - a.bias;
-                            const double right = (1. - b.scale) * next.load(p) - b.bias;
-                            return coefficient * volume * ((1. - theta) * left + theta * right) / (double(Geometry::spacing) * Geometry::spacing);
-                        };
-                        if (Geometry::component(p) == 0) low += flux(Side::Low);
-                        if (Geometry::component(p) == Geometry::count - 1) high += flux(Side::High);
-                    }
+                    using Geometry  = FieldAxis<typename Read::Lattice, axis>;
+                    const auto flux = [&](Side side) {
+                        const auto rule    = boundary.conditions.at(axis, side);
+                        const auto a       = rule.affine(.5f * Geometry::spacing, boundary.start.at(axis, side));
+                        const auto b       = rule.affine(.5f * Geometry::spacing, boundary.end.at(axis, side));
+                        const double left  = (1. - a.scale) * q - a.bias;
+                        const double right = (1. - b.scale) * next.load(p) - b.bias;
+                        return coefficient * volume * ((1. - theta) * left + theta * right) / (double(Geometry::spacing) * Geometry::spacing);
+                    };
+                    if (Geometry::component(p) == 0) low += flux(Side::Low);
+                    if (Geometry::component(p) == Geometry::count - 1) high += flux(Side::High);
                 };
                 direction.template operator()<Axis::X>(sum.low_x, sum.high_x);
                 direction.template operator()<Axis::Y>(sum.low_y, sum.high_y);

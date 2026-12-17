@@ -57,7 +57,6 @@ namespace pyro {
 
     struct DomainConfig {
         DomainGeometry geometry;
-        PeriodicAxes axes;
         std::array<FaceConfig, 6> boundaries;
     };
 
@@ -95,9 +94,7 @@ namespace pyro {
 
     struct FluxConfig {
         MomentumConfig scheme;
-        FaceIntegration faces;
         FluxLimit limit;
-        int order;
         bool coupled;
         Integration integration;
         CarrierTime carrier;
@@ -112,7 +109,6 @@ namespace pyro {
 
     struct DiffusionConfig {
         DiffusionMethod method;
-        int order;
         std::optional<Splitting> splitting;
         Track<float> coefficient;
         std::optional<ImplicitConfig> implicit;
@@ -141,22 +137,16 @@ namespace pyro {
         int interval;
     };
 
-    struct IterationConfig {
-        InitialGuess guess;
+    using FaceCoefficients = std::array<std::vector<float>, 3>;
+
+    struct PressureConfig {
+        std::variant<std::monostate, float, FaceCoefficients> coefficient;
+        bool project_initial;
+        InitialGuess first_guess, guess;
         Precision reduction;
         int iterations;
         std::optional<ToleranceConfig> tolerance;
         std::variant<KrylovConfig, MultigridConfig> algorithm;
-    };
-
-    using FaceCoefficients = std::array<std::vector<float>, 3>;
-
-    struct PressureConfig {
-        PoissonStencil stencil;
-        std::variant<std::monostate, float, FaceCoefficients> coefficient;
-        std::optional<IterationConfig> iteration;
-        bool project_initial;
-        InitialGuess first;
         std::vector<float> potential, expansion;
     };
 
@@ -182,7 +172,6 @@ namespace pyro {
         Storage storage;
         bool packed;
         Prediction prediction;
-        int transfer;
         InitialConfig initial;
         std::variant<std::monostate, CharacteristicConfig, MomentumConfig> transport;
         std::optional<DiffusionConfig> viscosity;
@@ -205,7 +194,6 @@ namespace pyro {
     struct BuoyancySpec {
         BuoyancyMode mode;
         ForceDirection direction;
-        int order;
         constexpr bool operator==(const BuoyancySpec&) const = default;
     };
 

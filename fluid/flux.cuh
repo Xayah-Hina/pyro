@@ -1,12 +1,12 @@
 #ifndef PYRO_FLUID_FLUX_CUH
 #define PYRO_FLUID_FLUX_CUH
-#include "types.cuh"
 #include "../core/reduction.cuh"
 #include "../grid/control_volume.cuh"
 #include "../grid/vector_field.cuh"
 #include "../numerics/reconstruction.cuh"
 #include "flow_boundary.cuh"
 #include "integration.cuh"
+#include "types.cuh"
 #include <concepts>
 #include <cstddef>
 #include <cuda/std/array>
@@ -47,7 +47,7 @@ namespace pyro {
         static constexpr auto n     = ControlVolume<Lattice>::n;
         static constexpr auto shape = [] {
             auto dims = n;
-            if constexpr (!Geometry::periodic) ++Geometry::component(dims);
+            ++Geometry::component(dims);
             return dims;
         }();
         static constexpr std::size_t bytes = (sizeof(float) * shape.x * shape.y * shape.z + 15) / 16 * 16;
@@ -66,37 +66,24 @@ namespace pyro {
                 int3 q                   = p;
                 int& a                   = ComponentAxis::component(p);
                 int& b                   = ComponentAxis::component(q);
-                if constexpr (ComponentAxis::periodic) b = b == 0 ? ComponentAxis::count - 1 : b - 1;
-                else {
-                    a = min(a, ComponentAxis::count - 1);
-                    b = max(0, b - 1);
-                }
+                a                        = min(a, ComponentAxis::count - 1);
+                b                        = max(0, b - 1);
                 return .5f * (face.load(p) + face.load(q));
             }
         }
 
-        template <int order, typename Faces>
+        template <typename Faces>
         __device__ static float speed(Faces faces, int3 p, unsigned walls) {
-            static_assert(order == 2 || order == 4);
-            if constexpr (!Geometry::periodic) {
-                const int i = Geometry::component(p);
-                if ((i == 0 || i == Geometry::count) && (walls & FlowFace::bit(axis, i ? Side::High : Side::Low))) return 0.f;
-            }
-            const float center = velocity(faces, p);
-            if constexpr (order == 4) {
-                static_assert(Lattice::location == Location::Cell && Lattice::periodic == PeriodicAxes::XYZ);
-                const float a = velocity(faces, ControlVolume<Lattice>::template shift<axis>(p, -1));
-                const float b = velocity(faces, ControlVolume<Lattice>::template shift<axis>(p, 1));
-                return center + ((center - a) + (center - b)) / 24.f;
-            } else return center;
+            const int i = Geometry::component(p);
+            if ((i == 0 || i == Geometry::count) && (walls & FlowFace::bit(axis, i ? Side::High : Side::Low))) return 0.f;
+            return velocity(faces, p);
         }
     };
 
-    template <Reconstruction scheme, Slope slope, FluxStorage storage, FluxLimit limit, Convection form, FaceIntegration integration, int divergence_order>
-        requires (limit == FluxLimit::None || form == Convection::Conservative) && (divergence_order == 2 || divergence_order == 4)
+    template <Reconstruction scheme, Slope slope, FluxStorage storage, FluxLimit limit, Convection form>
+        requires (limit == FluxLimit::None || form == Convection::Conservative)
     struct Flux {
-        static constexpr auto limiting  = limit;
-        static constexpr int divergence = divergence_order;
+        static constexpr auto limiting = limit;
 
         template <typename Lattice>
         struct Workspace {
@@ -134,55 +121,24 @@ namespace pyro {
             __device__ float sample(int3 p, int offset) const {
                 int& i = FieldAxis<Lattice, axis>::component(p);
                 i += offset;
-                if constexpr (FieldAxis<Lattice, axis>::periodic) {
-                    if (unsigned(i) >= FieldAxis<Lattice, axis>::length) i = FieldAxis<Lattice, axis>::wrap(i);
-                } else i = max(0, min(FieldAxis<Lattice, axis>::count - 1, i));
+                i = max(0, min(FieldAxis<Lattice, axis>::count - 1, i));
                 return field.load(p);
             }
 
             template <Axis axis>
             __device__ float speed(int3 p) const {
-                return Interface<Lattice, axis>::template speed<divergence_order>(faces, p, bc.walls);
-            }
-
-            template <Axis axis>
-            __device__ float2 reconstruct(int3 p) const {
-                const float u = speed<axis>(p);
-                const int up  = u >= 0.f ? -1 : 0;
-                return {u, ReconstructionScheme<scheme, slope>::at([&](int delta) { return sample<axis>(p, up + (u >= 0.f ? delta : -delta)); })};
-            }
-
-            template <Axis axis>
-            __device__ float average_product(int3 p) const {
-                static_assert(Lattice::location == Location::Cell && Lattice::periodic == PeriodicAxes::XYZ);
-                constexpr auto a = Axis((int(axis) + 1) % 3), b = Axis((int(axis) + 2) % 3);
-                const float2 center = reconstruct<axis>(p);
-                const auto line     = [&]<Axis transverse>() {
-                    const auto read = [&](int i) { return reconstruct<axis>(Volume::template shift<transverse>(p, i)); };
-                    const auto m = read(-2), l = read(-1), r = read(1), h = read(2);
-                    const auto derivative = [](float m, float l, float c, float r, float h) { return float3{(8.f * (r - l) - (h - m)) / 12.f, (l - c) + (r - c), .5f * (h - m) - (r - l)}; };
-                    const auto u          = derivative(m.x, l.x, center.x, r.x, h.x);
-                    const auto q          = derivative(m.y, l.y, center.y, r.y, h.y);
-                    return u.x * q.x / 12.f + (u.y * q.y - u.x * q.z - u.z * q.x) / 720.f;
-                };
-                const auto corner = [&](int i, int j) { return reconstruct<axis>(Volume::template shift<a>(Volume::template shift<b>(p, j), i)); };
-                const auto ll = corner(-1, -1), rr = corner(1, 1), lr = corner(-1, 1), rl = corner(1, -1);
-                const float cross = ((ll.x - lr.x) + (rr.x - rl.x)) * ((ll.y - lr.y) + (rr.y - rl.y)) / 2304.f;
-                return center.x * center.y + line.template operator()<a>() + line.template operator()<b>() + cross;
+                return Interface<Lattice, axis>::speed(faces, p, bc.walls);
             }
 
             template <Axis axis, bool low>
             __device__ float face(int3 p) const {
                 const float u = speed<axis>(p);
-                if constexpr (!FieldAxis<Lattice, axis>::periodic) {
-                    const int i = FieldAxis<Lattice, axis>::component(p);
-                    if (i == 0) return u * (u > 0.f ? bc.exterior.at(axis, Side::Low) : sample<axis>(p, 0));
-                    if (i == FieldAxis<Lattice, axis>::count) return u * (u < 0.f ? bc.exterior.at(axis, Side::High) : sample<axis>(p, -1));
-                }
+                const int i   = FieldAxis<Lattice, axis>::component(p);
+                if (i == 0) return u * (u > 0.f ? bc.exterior.at(axis, Side::Low) : sample<axis>(p, 0));
+                if (i == FieldAxis<Lattice, axis>::count) return u * (u < 0.f ? bc.exterior.at(axis, Side::High) : sample<axis>(p, -1));
                 const int up = u >= 0.f ? -1 : 0;
                 if constexpr (low) return u * sample<axis>(p, up);
-                else if constexpr (integration == FaceIntegration::Transverse) return average_product<axis>(p);
-                else return u * reconstruct<axis>(p).y;
+                else return u * ReconstructionScheme<scheme, slope>::at([&](int delta) { return sample<axis>(p, up + (u >= 0.f ? delta : -delta)); });
             }
 
             template <Axis axis>
@@ -196,10 +152,8 @@ namespace pyro {
                 const float hi = high<axis>(p);
                 if constexpr (limit == FluxLimit::None) return hi;
                 else {
-                    if constexpr (!FieldAxis<Lattice, axis>::periodic) {
-                        const int i = FieldAxis<Lattice, axis>::component(p);
-                        if (i == 0 || i == FieldAxis<Lattice, axis>::count) return hi;
-                    }
+                    const int i = FieldAxis<Lattice, axis>::component(p);
+                    if (i == 0 || i == FieldAxis<Lattice, axis>::count) return hi;
                     const float lo     = face<axis, true>(p);
                     const float2 left  = work.ratio(Volume::template shift<axis>(p, -1));
                     const float2 right = work.ratio(p);
@@ -216,10 +170,8 @@ namespace pyro {
                         const float left = speed<axis>(p), right = speed<axis>(r);
                         float a = .5f * (sample<axis>(p, -1) - q);
                         float b = .5f * (q - sample<axis>(p, 1));
-                        if constexpr (!FieldAxis<Lattice, axis>::periodic) {
-                            if (FieldAxis<Lattice, axis>::component(p) == 0 && left > 0.f) a = bc.exterior.at(axis, Side::Low) - q;
-                            if (FieldAxis<Lattice, axis>::component(r) == FieldAxis<Lattice, axis>::count && right < 0.f) b = q - bc.exterior.at(axis, Side::High);
-                        }
+                        if (FieldAxis<Lattice, axis>::component(p) == 0 && left > 0.f) a = bc.exterior.at(axis, Side::Low) - q;
+                        if (FieldAxis<Lattice, axis>::component(r) == FieldAxis<Lattice, axis>::count && right < 0.f) b = q - bc.exterior.at(axis, Side::High);
                         const float adv = left * a + right * b;
                         if constexpr (form == Convection::Advective) delta = adv;
                         else delta = .5f * (delta + adv);
@@ -236,11 +188,9 @@ namespace pyro {
                 const double volume = double(Volume::weight(p)) * Lattice::Domain::cell_volume;
                 sum.mass += volume * field.load(p);
                 const auto side = [&]<Axis axis>(double& low, double& upper) {
-                    if constexpr (!FieldAxis<Lattice, axis>::periodic) {
-                        const double area = volume / (FieldAxis<Lattice, axis>::spacing * Volume::template fraction<axis>(p));
-                        if (FieldAxis<Lattice, axis>::component(p) == 0) low -= area * limited<axis>(p);
-                        if (FieldAxis<Lattice, axis>::component(p) == FieldAxis<Lattice, axis>::count - 1) upper += area * limited<axis>(Interface<Lattice, axis>::right(p));
-                    }
+                    const double area = volume / (FieldAxis<Lattice, axis>::spacing * Volume::template fraction<axis>(p));
+                    if (FieldAxis<Lattice, axis>::component(p) == 0) low -= area * limited<axis>(p);
+                    if (FieldAxis<Lattice, axis>::component(p) == FieldAxis<Lattice, axis>::count - 1) upper += area * limited<axis>(Interface<Lattice, axis>::right(p));
                 };
                 side.template operator()<Axis::X>(sum.low_x, sum.high_x);
                 side.template operator()<Axis::Y>(sum.low_y, sum.high_y);
@@ -255,11 +205,10 @@ namespace pyro {
             __device__ static void run(int3 p, T op) {
                 const auto save = [&]<Axis axis>() {
                     op.work.template flux<axis>(p) = op.template face<axis, false>(p);
-                    if constexpr (!FieldAxis<typename T::Lattice, axis>::periodic)
-                        if (FieldAxis<typename T::Lattice, axis>::component(p) == FieldAxis<typename T::Lattice, axis>::count - 1) {
-                            const auto q                   = Interface<typename T::Lattice, axis>::right(p);
-                            op.work.template flux<axis>(q) = op.template face<axis, false>(q);
-                        }
+                    if (FieldAxis<typename T::Lattice, axis>::component(p) == FieldAxis<typename T::Lattice, axis>::count - 1) {
+                        const auto q                   = Interface<typename T::Lattice, axis>::right(p);
+                        op.work.template flux<axis>(q) = op.template face<axis, false>(q);
+                    }
                 };
                 save.template operator()<Axis::X>();
                 save.template operator()<Axis::Y>();
@@ -282,10 +231,9 @@ namespace pyro {
                         positive += fmaxf(flux, 0.f);
                         negative += fminf(flux, 0.f);
                         float neighbor = op.template sample<axis>(p, shift);
-                        if constexpr (!Geometry::periodic)
-                            if (Geometry::component(face) == 0 || Geometry::component(face) == Geometry::count) {
-                                if (factor * op.template speed<axis>(face) > 0.f) neighbor = op.bc.exterior.at(axis, shift < 0 ? Side::Low : Side::High);
-                            }
+                        if (Geometry::component(face) == 0 || Geometry::component(face) == Geometry::count) {
+                            if (factor * op.template speed<axis>(face) > 0.f) neighbor = op.bc.exterior.at(axis, shift < 0 ? Side::Low : Side::High);
+                        }
                         lower = fminf(lower, neighbor);
                         upper = fmaxf(upper, neighbor);
                     };
@@ -317,7 +265,7 @@ namespace pyro {
         template <typename Old, typename Read, typename Write, typename Faces>
         static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, Budget* budget, float decay) {
             static_assert(Read::Lattice::location == Write::Lattice::location && Read::Lattice::location == Old::Lattice::location);
-            static_assert(Read::Lattice::periodic == Faces::FieldType::periodic && std::same_as<typename Read::Lattice::Domain, typename Faces::FieldType::Domain>);
+            static_assert(std::same_as<typename Read::Lattice::Domain, typename Faces::FieldType::Domain>);
             const Transport<Read, Faces> op{src, faces, bc, {scratch}};
             if constexpr (storage == FluxStorage::Stored) ControlVolume<typename Read::Lattice>::template launch<Store>(stream, op);
             if constexpr (limit != FluxLimit::None) ControlVolume<typename Read::Lattice>::template launch<Ratios>(stream, op, dt, decay);
@@ -334,7 +282,7 @@ namespace pyro {
         static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary, Budget* budget) {
             static_assert(limit == FluxLimit::None || method != Integration::Midpoint);
             constexpr int count = Stage::count(method);
-            const auto bc = [&](int index) {
+            const auto bc       = [&](int index) {
                 if constexpr (std::same_as<std::remove_cvref_t<decltype(boundary)>, FluxBoundary>) return boundary;
                 else return boundary(Stage::at(method, index).input);
             };

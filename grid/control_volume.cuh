@@ -17,12 +17,12 @@ namespace pyro {
 
     template <typename Lattice>
     struct ControlVolume {
-        static constexpr auto site         = Lattice::location;
-        static constexpr auto axes         = Lattice::periodic;
+        static constexpr auto site = Lattice::location;
+
         static constexpr auto n            = Lattice::active_box.extent;
         static constexpr unsigned count    = Lattice::active_box.size();
         static constexpr std::size_t bytes = (count * sizeof(float) + 15) / 16 * 16;
-        using Scalar                       = Field<typename Lattice::Domain, FP32, site, Storage::Linear, axes, NoGhost>;
+        using Scalar                       = Field<typename Lattice::Domain, FP32, site, Storage::Linear, NoGhost>;
 
         __host__ __device__ static constexpr int3 index(unsigned i) {
             constexpr auto shape = n;
@@ -32,18 +32,14 @@ namespace pyro {
 
         template <Axis axis>
         __device__ static int3 shift(int3 p, int offset) {
-            using Geometry = FieldAxis<Lattice, axis>;
-            int& i         = Geometry::component(p);
-            i += offset;
-            if constexpr (Geometry::periodic && Geometry::count == 1) i = 0;
-            else if constexpr (Geometry::periodic) i = i < 0 ? i + Geometry::count : i >= Geometry::count ? i - Geometry::count : i;
+            FieldAxis<Lattice, axis>::component(p) += offset;
             return p;
         }
 
         template <Axis axis>
         __device__ static float fraction(int3 p) {
             using Geometry = FieldAxis<Lattice, axis>;
-            if constexpr (Geometry::on_grid && !Geometry::periodic)
+            if constexpr (Geometry::on_grid)
                 if (Geometry::component(p) == 0 || Geometry::component(p) == Geometry::length) return .5f;
             return 1.f;
         }

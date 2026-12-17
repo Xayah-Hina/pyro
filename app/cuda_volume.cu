@@ -13,7 +13,7 @@ namespace pyro {
             const int3 p = Block3D<32, 4, 2>::index();
             if (p.x >= extent.x || p.y >= extent.y || p.z >= extent.z) return;
             const float value = Transfer<2>::stencil<site, Location::Cell>(p, [&](int3 q) {
-                const int3 local{field.lower.x + (q.x == field.extent.x ? 0 : q.x), field.lower.y + (q.y == field.extent.y ? 0 : q.y), field.lower.z + (q.z == field.extent.z ? 0 : q.z)};
+                const int3 local{field.lower.x + q.x, field.lower.y + q.y, field.lower.z + q.z};
                 if (field.storage == Storage::Array) {
                     if (field.precision == Precision::Single) {
                         if (field.channels == 1) return SurfaceView<FP32, false>{field.surface}.load(local);

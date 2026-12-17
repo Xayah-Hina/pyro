@@ -26,29 +26,27 @@ namespace pyro {
         };
     }
 
-    template <typename GridType, PeriodicAxes axes, int levels, IntergridMethod interpolation, RelaxationMethod method, typename Coefficient, typename T, ColorMapping mapping>
+    template <typename GridType, int levels, IntergridMethod interpolation, RelaxationMethod method, typename Coefficient, typename T, ColorMapping mapping>
         requires (levels >= 2 && levels < 31) && (std::is_void_v<Coefficient> || std::same_as<Coefficient, float>) && (std::same_as<T, float> || std::same_as<T, double>) && (method != RelaxationMethod::Jacobi)
     struct Multigrid {
-        using Domain                           = GridType;
-        using Smoother                         = Relaxation<method>;
-        static constexpr auto site             = Location::Cell;
-        static constexpr PeriodicAxes periodic = axes;
+        using Domain               = GridType;
+        using Smoother             = Relaxation<method>;
+        static constexpr auto site = Location::Cell;
 
         template <int level>
         using Level = std::conditional_t<level == 0, Domain, Grid<detail::CoarsePreset<Domain, level>>>;
 
         template <int level>
-        using Operator = PoissonOperator<Level<level>, axes, PoissonStencil::Second, Coefficient>;
+        using Operator = PoissonOperator<Level<level>, Coefficient>;
 
         template <int level>
-        using Cell = Field<Level<level>, FP32, Location::Cell, Storage::Linear, axes, NoGhost>;
+        using Cell = Field<Level<level>, FP32, Location::Cell, Storage::Linear, NoGhost>;
 
         template <int level>
         using Mean = CellMean<Level<level>, T, 256, 4096>;
 
         static constexpr int ratio = 1 << (levels - 1);
         static_assert(Domain::resolution.x % ratio == 0 && Domain::resolution.y % ratio == 0 && Domain::resolution.z % ratio == 0);
-        static_assert(Smoother::jacobi || detail::RedBlackOperator<Operator<levels - 1>>);
 
         struct Smoothing {
             int sweeps       = 2;
@@ -88,30 +86,30 @@ namespace pyro {
               smoothing(smoothing),
               coarse(make_coarse(conditions, beta, std::make_index_sequence<levels - 1>{})) {}
 
-        template <InitialGuess guess, detail::PoissonCell<Domain, axes, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
+        template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
         void solve_fixed(Rhs rhs, FieldType& solution, Workspace work, FixedBudget budget, Report* report, cuda::stream_ref stream) const {
             solve<guess>(rhs, solution.write_view(), work, budget, report, nullptr, stream);
         }
 
-        template <InitialGuess guess, detail::PoissonCell<Domain, axes, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
+        template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
         void solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance budget, Report& host, cuda::stream_ref stream) const {
             solve<guess>(rhs, solution.write_view(), work, budget, work.report, &host, stream);
         }
 
-        template <InitialGuess guess, detail::PoissonCell<Domain, axes, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
+        template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
         [[nodiscard]] Report solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance budget, cuda::stream_ref stream) const {
             Report host{};
             solve_until<guess>(rhs, solution, work, budget, host, stream);
             return host;
         }
 
-        template <detail::PoissonCell<Domain, axes, false> Rhs, detail::PoissonCell<Domain, axes, true> Write, typename Guard>
+        template <detail::PoissonCell<Domain, false> Rhs, detail::PoissonCell<Domain, true> Write, typename Guard>
         void apply_preconditioner(Rhs residual, Write correction, Workspace work, cuda::stream_ref stream, Guard enabled) const {
             if (op.has_constant_nullspace) Mean<0>::compute(residual, &work.report->rhs_mean, work.scratch, stream, enabled);
             fine_cycle<true>(residual, correction, work, &work.report->rhs_mean, stream, enabled);
         }
 
-        template <detail::PoissonCell<Domain, axes, false> Rhs, typename Outer, detail::PoissonCell<Domain, axes, true> Write, typename Guard>
+        template <detail::PoissonCell<Domain, false> Rhs, typename Outer, detail::PoissonCell<Domain, true> Write, typename Guard>
         void apply_preconditioner(detail::ProjectedRhs<Rhs, Outer> residual, Write correction, Workspace work, cuda::stream_ref stream, Guard enabled) const {
             cycle<0, true, true, true>(op, residual, correction, work, stream, enabled);
         }
@@ -178,7 +176,7 @@ namespace pyro {
         template <int level>
         struct CoarseLevel {
             Operator<level> op;
-            Intergrid<Level<level - 1>, Level<level>, axes, interpolation> transfer;
+            Intergrid<Level<level - 1>, Level<level>, interpolation> transfer;
 
             constexpr CoarseLevel(const BoundaryConditions& conditions, typename Operator<0>::Beta beta)
                 : op(conditions, beta),
@@ -194,9 +192,7 @@ namespace pyro {
 
         template <bool zero, typename Rhs, typename Write, typename Guard>
         void fine_cycle(Rhs rhs, Write solution, Workspace work, const T* rhs_mean, cuda::stream_ref stream, Guard enabled) const {
-            const auto projected = [&] { cycle<0, zero, true, false>(op, detail::ProjectedRhs<Rhs, T>{rhs, rhs_mean}, solution, work, stream, enabled); };
-            if constexpr (axes == PeriodicAxes::XYZ) projected();
-            else if (op.has_constant_nullspace) projected();
+            if (op.has_constant_nullspace) cycle<0, zero, true, false>(op, detail::ProjectedRhs<Rhs, T>{rhs, rhs_mean}, solution, work, stream, enabled);
             else cycle<0, zero, false, false>(op, rhs, solution, work, stream, enabled);
         }
 
@@ -300,9 +296,9 @@ namespace pyro {
         }
     };
 
-    template <typename GridType, PeriodicAxes axes, int levels, IntergridMethod interpolation, RelaxationMethod method, typename Coefficient, typename T, ColorMapping mapping>
+    template <typename GridType, int levels, IntergridMethod interpolation, RelaxationMethod method, typename Coefficient, typename T, ColorMapping mapping>
         requires (levels >= 2 && levels < 31) && (std::is_void_v<Coefficient> || std::same_as<Coefficient, float>) && (std::same_as<T, float> || std::same_as<T, double>) && (method != RelaxationMethod::Jacobi)
-    struct Multigrid<GridType, axes, levels, interpolation, method, Coefficient, T, mapping>::Workspace {
+    struct Multigrid<GridType, levels, interpolation, method, Coefficient, T, mapping>::Workspace {
         static constexpr std::size_t alignment                       = 128;
         static constexpr std::array<std::size_t, levels + 1> offsets = [] {
             std::array<std::size_t, levels + 1> result{};

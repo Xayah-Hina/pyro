@@ -12,7 +12,7 @@
 
 namespace pyro {
     namespace detail {
-        enum struct Operation : unsigned char { First, Second, Mixed, Gradient, Divergence, Curl, Laplacian, DivGrad };
+        enum struct Operation : unsigned char { First, Second, Mixed, Gradient, Divergence, Curl, Laplacian };
 
         template <typename Scalar, typename Vector>
         concept ScalarVector = std::same_as<typename Scalar::FieldType::Value, float> && (Scalar::Lattice::location == ((Vector::FieldType::vector_layout == VectorLayout::Cell || Vector::FieldType::vector_layout == VectorLayout::MAC) ? Location::Cell : Location::Vertex));
@@ -37,7 +37,6 @@ namespace pyro {
                 else dst.store(index, Ops::curl(src, index, bc...));
             }
             if constexpr (op == Operation::Laplacian) dst.store(index, Ops::laplacian(src, index, bc...));
-            if constexpr (op == Operation::DivGrad) dst.store(index, Ops::div_grad(src, index, bc...));
         }
     }
 
@@ -113,10 +112,10 @@ namespace pyro {
             return sum_second<false>(field, index, bc...);
         }
 
-        template <typename View, typename... BC>
-            requires std::same_as<typename View::FieldType::Value, float> && (sizeof...(BC) == 0 || View::FieldType::periodic == PeriodicAxes::XYZ)
-        __device__ static float div_grad(View field, int3 index, const BC&... bc) {
-            return sum_second<true>(field, index, bc...);
+        template <typename View>
+            requires std::same_as<typename View::FieldType::Value, float>
+        __device__ static float div_grad(View field, int3 index) {
+            return sum_second<true>(field, index);
         }
 
         template <Axis axis, Placement placement, detail::ReadableField Read, detail::WritableField Write, typename... BC>
@@ -171,12 +170,6 @@ namespace pyro {
                 laplacian(src.y, dst.y, stream, bc[1]...);
                 laplacian(src.z, dst.z, stream, bc[2]...);
             } else launch<detail::Operation::Laplacian, Axis::X, Placement::Collocated, Axis::Y, Placement::Collocated>(src, dst, stream, bc...);
-        }
-
-        template <detail::ReadableField Read, detail::WritableField Write, typename... BC>
-            requires detail::SameGrid<Read, Write> && (Read::FieldType::periodic == PeriodicAxes::XYZ) && std::same_as<typename Read::FieldType::Value, float> && (Read::Lattice::location == Write::Lattice::location)
-        static void div_grad(Read src, Write dst, cuda::stream_ref stream, const BC&... bc) {
-            launch<detail::Operation::DivGrad, Axis::X, Placement::Collocated, Axis::Y, Placement::Collocated>(src, dst, stream, bc...);
         }
 
     private:

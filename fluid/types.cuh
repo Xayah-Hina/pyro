@@ -9,7 +9,6 @@ namespace pyro {
     enum struct Integration : unsigned char { Euler, Midpoint, SspRK2, SspRK3 };
     enum struct Splitting : unsigned char { Lie, Strang };
     enum struct DiffusionMethod : unsigned char { Explicit, BackwardEuler, CrankNicolson };
-    enum struct FaceIntegration : unsigned char { Product, Transverse };
     enum struct FluxLimit : unsigned char { None, Positive, Bounded };
     enum struct Convection : unsigned char { Conservative, Advective, Skew };
     enum struct CarrierTime : unsigned char { Old, New, Interpolated, Midpoint };

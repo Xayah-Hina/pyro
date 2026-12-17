@@ -1,19 +1,19 @@
 #ifndef PYRO_GRID_VECTOR_FIELD_CUH
 #define PYRO_GRID_VECTOR_FIELD_CUH
-#include "types.cuh"
 #include "field.cuh"
+#include "types.cuh"
 #include <concepts>
 #include <cuda/memory_pool>
 #include <cuda/stream>
 #include <type_traits>
 
 namespace pyro {
-    template <typename GridType, typename Format, VectorLayout arrangement, Storage kind, PeriodicAxes axes, typename Layers>
+    template <typename GridType, typename Format, VectorLayout arrangement, Storage kind, typename Layers>
     struct VectorField;
 
-    template <typename GridType, typename DataFormat, VectorLayout arrangement, Storage kind, PeriodicAxes axes, typename Layers>
+    template <typename GridType, typename DataFormat, VectorLayout arrangement, Storage kind, typename Layers>
         requires std::same_as<typename DataFormat::Value, float>
-    struct VectorField<GridType, DataFormat, arrangement, kind, axes, Layers> {
+    struct VectorField<GridType, DataFormat, arrangement, kind, Layers> {
         using Domain                    = GridType;
         using Format                    = DataFormat;
         static constexpr auto layout    = kind;
@@ -21,8 +21,8 @@ namespace pyro {
         using Value                     = float3;
 
         static constexpr VectorLayout vector_layout = arrangement;
-        static constexpr PeriodicAxes periodic      = axes;
-        static constexpr bool collocated            = arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex;
+
+        static constexpr bool collocated = arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex;
 
         template <Location face, Location edge>
         static constexpr Location component_site = arrangement == VectorLayout::MAC  ? face
@@ -31,7 +31,7 @@ namespace pyro {
                                                                                      : Location::Vertex;
 
         template <Location face, Location edge>
-        using Component = Field<Domain, DataFormat, component_site<face, edge>, kind, axes, Layers>;
+        using Component = Field<Domain, DataFormat, component_site<face, edge>, kind, Layers>;
 
         using X = Component<Location::FaceX, Location::EdgeX>;
         using Y = Component<Location::FaceY, Location::EdgeY>;
@@ -93,19 +93,19 @@ namespace pyro {
         WriteView write_view() noexcept { return {x.write_view(), y.write_view(), z.write_view()}; }
     };
 
-    template <typename GridType, typename DataFormat, VectorLayout arrangement, Storage kind, PeriodicAxes axes, typename Layers>
+    template <typename GridType, typename DataFormat, VectorLayout arrangement, Storage kind, typename Layers>
         requires std::same_as<typename DataFormat::Value, float4> && (arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex)
-    struct VectorField<GridType, DataFormat, arrangement, kind, axes, Layers> {
+    struct VectorField<GridType, DataFormat, arrangement, kind, Layers> {
         using Domain                    = GridType;
         using Format                    = DataFormat;
         static constexpr auto layout    = kind;
         static constexpr bool is_packed = true;
         using Value                     = float3;
-        using Packed                    = Field<Domain, DataFormat, arrangement == VectorLayout::Cell ? Location::Cell : Location::Vertex, kind, axes, Layers>;
+        using Packed                    = Field<Domain, DataFormat, arrangement == VectorLayout::Cell ? Location::Cell : Location::Vertex, kind, Layers>;
 
         static constexpr VectorLayout vector_layout = arrangement;
-        static constexpr PeriodicAxes periodic      = axes;
-        static constexpr bool collocated            = true;
+
+        static constexpr bool collocated = true;
 
         template <bool writable>
         struct View {

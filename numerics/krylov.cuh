@@ -1,9 +1,9 @@
 #ifndef PYRO_NUMERICS_KRYLOV_CUH
 #define PYRO_NUMERICS_KRYLOV_CUH
-#include "types.cuh"
 #include "../grid/control_volume.cuh"
 #include "mean.cuh"
 #include "poisson.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
@@ -40,17 +40,17 @@ namespace pyro {
     };
 
     namespace detail {
-        template <typename View, typename Domain, PeriodicAxes axes, Location site, bool writable>
-        concept KrylovVector = FieldView<View, writable> && OnGrid<View, Domain, axes> && std::same_as<typename View::FieldType::Format, FP32> && (View::FieldType::location == site && View::FieldType::layout != Storage::Array);
+        template <typename View, typename Domain, Location site, bool writable>
+        concept KrylovVector = FieldView<View, writable> && OnGrid<View, Domain> && std::same_as<typename View::FieldType::Format, FP32> && (View::FieldType::location == site && View::FieldType::layout != Storage::Array);
 
-        template <typename System, typename Domain, PeriodicAxes axes, KrylovMethod method, typename Field, typename Inverse, Location site>
-        concept KrylovSystem = std::same_as<typename System::Domain, Domain> && (System::periodic == axes) && (System::site == site) && requires(Field& solution) {
-            { solution.read_view() } -> KrylovVector<Domain, axes, site, false>;
-            { solution.write_view() } -> KrylovVector<Domain, axes, site, true>;
+        template <typename System, typename Domain, KrylovMethod method, typename Field, typename Inverse, Location site>
+        concept KrylovSystem = std::same_as<typename System::Domain, Domain> && (System::site == site) && requires(Field& solution) {
+            { solution.read_view() } -> KrylovVector<Domain, site, false>;
+            { solution.write_view() } -> KrylovVector<Domain, site, true>;
         } && ((method == KrylovMethod::MGPCG && std::is_null_pointer_v<Inverse> && requires(System mg) {
             mg.op;
             typename System::Workspace;
-        }) || (requires { System::stencil; } && (((method == KrylovMethod::CG || method == KrylovMethod::DiagonalPCG) && std::is_null_pointer_v<Inverse>) || (method == KrylovMethod::CachedDiagonalPCG && KrylovVector<Inverse, Domain, axes, site, false>) )));
+        }) || (requires { System::has_mass_term; } && (((method == KrylovMethod::CG || method == KrylovMethod::DiagonalPCG) && std::is_null_pointer_v<Inverse>) || (method == KrylovMethod::CachedDiagonalPCG && KrylovVector<Inverse, Domain, site, false>) )));
 
         template <unsigned count, bool projected, bool reset, bool eager, typename State>
         __global__ void krylov_direction(float* direction, const float* z, const State* state) {
@@ -68,7 +68,7 @@ namespace pyro {
         }
     }
 
-    template <typename Domain, PeriodicAxes axes, typename T, int threads, unsigned block_limit, Location site>
+    template <typename Domain, typename T, int threads, unsigned block_limit, Location site>
         requires (std::same_as<T, float> || std::same_as<T, double>)
     struct Krylov {
         using Report = SolveReport<T>;
@@ -92,27 +92,27 @@ namespace pyro {
         template <KrylovMethod method, typename System>
         using WorkspaceFor = std::conditional_t<method == KrylovMethod::MGPCG, MultigridWorkspace<System>, Workspace>;
 
-        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, axes, site, false> Rhs, typename Field, typename Inverse>
-            requires detail::KrylovSystem<System, Domain, axes, method, Field, Inverse, site>
+        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
+            requires detail::KrylovSystem<System, Domain, method, Field, Inverse, site>
         static void solve_fixed(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> work, FixedBudget budget, Report* report, cuda::stream_ref stream, Inverse inverse) {
             solve<method, guess, projection>(system, rhs, solution, work, budget, report, nullptr, stream, inverse);
         }
 
-        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, axes, site, false> Rhs, typename Field, typename Inverse>
-            requires detail::KrylovSystem<System, Domain, axes, method, Field, Inverse, site>
+        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
+            requires detail::KrylovSystem<System, Domain, method, Field, Inverse, site>
         static void solve_until(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> work, Tolerance<T> budget, Report& host, cuda::stream_ref stream, Inverse inverse) {
             solve<method, guess, projection>(system, rhs, solution, work, budget, nullptr, &host, stream, inverse);
         }
 
-        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, axes, site, false> Rhs, typename Field, typename Inverse>
-            requires detail::KrylovSystem<System, Domain, axes, method, Field, Inverse, site>
+        template <KrylovMethod method, InitialGuess guess, MultigridProjection projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
+            requires detail::KrylovSystem<System, Domain, method, Field, Inverse, site>
         [[nodiscard]] static Report solve_until(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> work, Tolerance<T> budget, cuda::stream_ref stream, Inverse inverse) {
             auto host = cuda::make_pinned_buffer<Report>(stream, 1, cuda::no_init);
             solve_until<method, guess, projection>(system, rhs, solution, work, budget, *host.data(), stream, inverse);
             return *host.data();
         }
 
-        using Vector                     = Field<Domain, FP32, site, Storage::Linear, axes, NoGhost>;
+        using Vector                     = Field<Domain, FP32, site, Storage::Linear, NoGhost>;
         static constexpr unsigned count  = ControlVolume<Vector>::count;
         static constexpr unsigned blocks = (count + threads - 1) / threads;
         using Reduce                     = TransformReduce<count, threads, block_limit>;
@@ -524,15 +524,14 @@ namespace pyro {
             };
 
             if constexpr (Op::has_mass_term) run.template operator()<false>();
-            else if constexpr (axes == PeriodicAxes::XYZ) run.template operator()<true>();
             else if (op.has_constant_nullspace) run.template operator()<true>();
             else run.template operator()<false>();
         }
     };
 
-    template <typename Domain, PeriodicAxes axes, typename T, int threads, unsigned block_limit, Location site>
+    template <typename Domain, typename T, int threads, unsigned block_limit, Location site>
         requires (std::same_as<T, float> || std::same_as<T, double>)
-    struct Krylov<Domain, axes, T, threads, block_limit, site>::Workspace {
+    struct Krylov<Domain, T, threads, block_limit, site>::Workspace {
         static constexpr std::size_t alignment     = alignof(State);
         static constexpr std::size_t stride        = (count * sizeof(float) + alignment - 1) / alignment * alignment;
         static constexpr std::size_t scratch_bytes = std::max(Reduce::template byte_count<Statistics>, Reduce::template byte_count<ProjectedProducts>);

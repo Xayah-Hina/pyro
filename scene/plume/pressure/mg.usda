@@ -1,0 +1,43 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    timeCodesPerSecond = 24
+    subLayers = [
+        @../base.usda@
+    ]
+)
+
+over "World" (
+    displayName = "Plume - MG"
+)
+{
+    over "Domain"
+    {
+        def Scope "Pressure"
+        {
+            custom token pyro:solver = "mg"
+            custom token pyro:coefficient = "unit"
+            custom token pyro:expansion = "none"
+
+            custom bool pyro:project_initial = true
+            custom token pyro:first_guess = "zero"
+            custom token pyro:initial_guess = "existing"
+
+            custom token pyro:control = "fixed"
+            custom int pyro:cycles = 6
+            custom token pyro:reduction = "fp64"
+
+            def Scope "Multigrid"
+            {
+                custom int pyro:levels = 6
+                custom token pyro:interpolation = "trilinear"
+                custom token pyro:smoother = "weighted_jacobi"
+                custom int pyro:sweeps = 2
+                custom int pyro:coarse_steps = 32
+                custom float pyro:omega = 0.6666666666666666
+            }
+        }
+    }
+}

@@ -1,6 +1,5 @@
 #ifndef PYRO_FLUID_STEP_CUH
 #define PYRO_FLUID_STEP_CUH
-#include "types.cuh"
 #include "../core/timing.cuh"
 #include "advection.cuh"
 #include "dissipation.cuh"
@@ -11,6 +10,7 @@
 #include "projection.cuh"
 #include "state.cuh"
 #include "step_workspace.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <array>
 #include <concepts>
@@ -31,24 +31,22 @@
 namespace pyro {
     enum struct StepPhase : unsigned char { Predict, Forces, FinalForces, Coupled, Viscosity, Faces, Rhs, Solve, Correct, Map, Field, DiffusePre, DiffusePost, Updates };
 
-    template <typename Matrix, int transfer_order, StepControl control, typename ExpansionField>
-        requires detail::ProjectionOperator<Matrix, typename Matrix::Domain, Matrix::periodic> && detail::ProjectionTransfer<transfer_order, Matrix::periodic> && detail::PoissonCell<typename ExpansionField::ReadView, typename Matrix::Domain, Matrix::periodic, false>
+    template <typename Matrix, StepControl control, typename ExpansionField>
+        requires detail::ProjectionOperator<Matrix, typename Matrix::Domain> && detail::PoissonCell<typename ExpansionField::ReadView, typename Matrix::Domain, false>
     struct PressureStage {
-        using Domain                = typename Matrix::Domain;
-        using Operator              = std::remove_cv_t<Matrix>;
-        using Potential             = typename Projection<Domain, Matrix::periodic>::Potential;
-        using Expansion             = typename ExpansionField::ReadView;
-        static constexpr auto axes  = Matrix::periodic;
-        static constexpr bool fixed = control == StepControl::Fixed;
-        static constexpr int order  = transfer_order;
+        using Domain    = typename Matrix::Domain;
+        using Operator  = std::remove_cv_t<Matrix>;
+        using Potential = typename Projection<Domain>::Potential;
+        using Expansion = typename ExpansionField::ReadView;
 
-        const Projection<Domain, Matrix::periodic> projection;
+        static constexpr bool fixed = control == StepControl::Fixed;
+
+        const Projection<Domain> projection;
         std::optional<Operator> op;
         Potential phi;
         BoundaryValues<float> values{};
         std::optional<Expansion> expansion;
         std::uint64_t count{};
-        std::optional<PeriodicPoisson<Domain>> fft;
         cuda::buffer<std::byte, cuda::mr::device_accessible> reports;
         std::optional<decltype(cuda::make_pinned_buffer<std::byte>(std::declval<cuda::stream_ref>(), std::size_t{}, cuda::no_init))> pinned;
         InitialGuess guess = InitialGuess::Zero;
@@ -63,20 +61,18 @@ namespace pyro {
     };
 
     template <typename State, typename Pressure, Integration integration>
-        requires ((std::is_void_v<Pressure> && State::periodic == PeriodicAxes::XYZ && State::Velocity::vector_layout == VectorLayout::MAC && integration == Integration::Euler) || (!State::prescribed && std::same_as<typename State::Domain, typename Pressure::Domain> && State::periodic == Pressure::axes))
+        requires ((std::is_void_v<Pressure> && State::Velocity::vector_layout == VectorLayout::MAC && integration == Integration::Euler) || (!State::prescribed && std::same_as<typename State::Domain, typename Pressure::Domain>) )
     struct Step {
-        using StateType = State;
+        using StateType                  = State;
         static constexpr auto integrator = integration;
-        using PressureType = Pressure;
-        using Domain       = typename State::Domain;
-        using Velocity     = typename State::Velocity;
-        using Faces        = typename State::FaceVelocity;
+        using PressureType               = Pressure;
+        using Domain                     = typename State::Domain;
+        using Velocity                   = typename State::Velocity;
+        using Faces                      = typename State::FaceVelocity;
 
-        using Project = Projection<Domain, State::periodic>;
+        using Project = Projection<Domain>;
         using Read    = typename Project::Potential::ReadView;
 
-        static constexpr auto axes       = State::periodic;
-        static constexpr bool periodic   = axes == PeriodicAxes::XYZ;
         static constexpr bool mac        = Velocity::vector_layout == VectorLayout::MAC;
         static constexpr bool multi      = integration != Integration::Euler;
         static constexpr auto evolution  = State::prescribed ? VelocityEvolution::Prescribed : std::is_void_v<Pressure> ? VelocityEvolution::Advected : VelocityEvolution::Projected;
@@ -89,22 +85,18 @@ namespace pyro {
 
         template <Location site>
         struct MapGroup {
-            using Coordinate                 = Field<Domain, std::conditional_t<periodic, FP32, FP32x4>, site, Storage::Linear, axes, NoGhost>;
-            static constexpr auto count      = Coordinate::active_box.size();
-            static constexpr auto byte_count = (count * (periodic ? 3 : 4) * sizeof(float) + alignof(float4) - 1) / alignof(float4) * alignof(float4);
+            using Coordinate                 = Field<Domain, FP32x4, site, Storage::Linear, NoGhost>;
+            static constexpr auto byte_count = Coordinate::Memory::byte_count;
             std::size_t index;
 
             template <bool writable>
             static auto view(std::byte* storage) {
-                using View = typename Coordinate::template View<writable>;
-                if constexpr (periodic) {
-                    auto* data = reinterpret_cast<float*>(storage);
-                    return cuda::std::array<View, 3>{View{{data}}, View{{data + count}}, View{{data + 2 * count}}};
-                } else return View{{reinterpret_cast<float4*>(storage)}};
+                return typename Coordinate::template View<writable>{{reinterpret_cast<float4*>(storage)}};
             }
         };
 
         State& state;
+        const AdvectionBoundary<true> velocity_boundary;
         cuda::stream_ref stream;
         std::conditional_t<projected, Pressure, std::monostate> pressure;
         std::uint64_t submitted{};
@@ -115,49 +107,44 @@ namespace pyro {
 
         Step(State& state, const FlowConditions& conditions, cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : state(state),
+              velocity_boundary(conditions),
               stream(stream),
               pressure([&] {
                   if constexpr (projected) return Pressure(conditions, stream, pool);
                   else return std::monostate{};
               }()),
               passive_boundary(conditions),
-              velocity_boundary(conditions),
               workspace(stream, pool),
               pool(pool),
               diffusion_records(stream, pool.as_ref()),
               failures(stream, pool.as_ref()) {}
-
-        Step(State& state, cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            requires periodic
-            : Step(state, {}, stream, pool) {}
 
         Step(const Step&)            = delete;
         Step& operator=(const Step&) = delete;
         Step(Step&&)                 = delete;
         Step& operator=(Step&&)      = delete;
 
-        template <typename Op, typename Trace, Filter filter, bool reuse_target, typename... Values>
-            requires (!prescribed && sizeof...(Values) == (periodic ? 0 : 1))
-        void bind_velocity(Values&... values) {
+        template <typename Op, typename Trace, Filter filter, bool reuse_target, typename Values>
+            requires (!prescribed)
+        void bind_velocity(Values& values) {
             static_assert(integration == Integration::Euler || integration == Integration::Midpoint);
             workspace.velocity = Op::template Workspace<Velocity, Velocity, reuse_target>::byte_count;
-            predict            = [this, &values...](float dt) { transport<Op, Trace, filter, CarrierTime::Old, reuse_target, true>(velocity(base()).read_view(), velocity(output).write_view(), dt * stage.scale, values...); };
+            predict            = [this, &values](float dt) { transport<Op, Trace, filter, CarrierTime::Old, reuse_target, true>(velocity(base()).read_view(), velocity(output).write_view(), dt * stage.scale, values); };
         }
 
-        template <typename Op, typename Trace, Filter filter, bool reuse_target, typename... Values>
-            requires (!mac && sizeof...(Values) == (periodic ? 0 : 1))
-        void bind_face_prediction(Values&... values) {
+        template <typename Op, typename Trace, Filter filter, bool reuse_target, typename Values>
+            requires (!mac)
+        void bind_face_prediction(Values& values) {
             static_assert(integration == Integration::Euler || integration == Integration::Midpoint);
             independent_faces = true;
             workspace.faces   = Op::template Workspace<Faces, Faces, reuse_target>::byte_count;
-            predict_faces     = [this, &values...](float dt) { transport<Op, Trace, filter, CarrierTime::Old, reuse_target, true>(faces(base()).read_view(), faces(output).write_view(), dt * stage.scale, values...); };
+            predict_faces     = [this, &values](float dt) { transport<Op, Trace, filter, CarrierTime::Old, reuse_target, true>(faces(base()).read_view(), faces(output).write_view(), dt * stage.scale, values); };
         }
 
         template <typename Op, bool independent>
         void bind_momentum(auto& exterior, Budget* momentum, Budget* face_momentum)
             requires projected
         {
-            static_assert(Pressure::Operator::stencil == PoissonStencil::Second);
             workspace.velocity = Op::template byte_count<Velocity>(momentum != nullptr);
             predict            = [this, &exterior, momentum](float dt) { Op::apply(velocity(base()).read_view(), velocity(input).read_view(), velocity(output).write_view(), faces(input).read_view(), stage, dt, workspace.storage.data(), stream, exterior, velocity_boundary.walls, momentum ? momentum + 3 * stage_index : nullptr); };
             if constexpr (!mac && independent) {
@@ -165,23 +152,6 @@ namespace pyro {
                 workspace.faces   = Op::template byte_count<Faces>(face_momentum != nullptr);
                 predict_faces     = [this, &exterior, face_momentum](float dt) { Op::apply(faces(base()).read_view(), faces(input).read_view(), faces(output).write_view(), faces(input).read_view(), stage, dt, workspace.storage.data(), stream, exterior, velocity_boundary.walls, face_momentum ? face_momentum + 3 * stage_index : nullptr); };
             }
-        }
-
-        void bind_fft(const auto& matrix)
-            requires (projected && periodic && fixed && Pressure::Operator::constant_coefficient)
-        {
-            pressure.op.emplace(matrix);
-            pressure.fft.emplace(stream, pool);
-            workspace.projection = pressure.fft->plan.byte_count;
-            pressure.setup       = [this] {
-                pressure.fft->plan.bind(workspace.storage.data());
-                pressure.rhs_view = pressure.phi.write_view();
-                const auto solver = Project::bind_fft(*pressure.op, *pressure.fft);
-                pressure.solve    = [this, solver](int slot, Read rhs, InitialGuess, std::uint64_t, bool) {
-                    timed(StepPhase::Solve, [&] { solver.launch(solver.op, rhs, pressure.phi, stream); }, 0);
-                    timed(StepPhase::Correct, [&] { correct(slot, nullptr); }, 0);
-                };
-            };
         }
 
         template <KrylovMethod method, InitialGuess guess, typename Solver, MultigridProjection mode, typename System, typename Budget, typename Inverse>
@@ -215,88 +185,65 @@ namespace pyro {
             return FieldSlots<FieldType, false>{fields, false, stream, pool};
         }
 
-        template <typename Op, typename Trace, Filter filter, CarrierTime time, bool reuse_target, typename Slots, typename... Args>
-        unsigned add_field(Slots& fields, Args&&... args) {
-            bind_views(
-                fields,
-                [this](auto views, auto values) {
-                    using FieldType   = typename decltype(views(0).first)::FieldType;
-                    workspace.passive = std::max(workspace.passive, Op::template Workspace<FieldType, FieldType, reuse_target>::byte_count);
-                    fused.emplace_back(field_count, [this, views, values](float dt) {
-                        const int n = state.current;
-                        if constexpr (periodic) transport<Op, Trace, filter, time, reuse_target, false>(views(n).first, views(1 - n).second, dt);
-                        else {
-                            prepare_texture(views(n));
-                            transport<Op, Trace, filter, time, reuse_target, false>(views(n).first, views(1 - n).second, dt, *values);
-                        }
-                    });
-                },
-                std::forward<Args>(args)...);
+        template <typename Op, typename Trace, Filter filter, CarrierTime time, bool reuse_target, typename Slots, typename Values, typename... Textures>
+        unsigned add_field(Slots& fields, Values& exterior, const Textures&... textures) {
+            const auto views  = bind_views(fields, textures...);
+            using FieldType   = typename decltype(views(0).first)::FieldType;
+            workspace.passive = std::max(workspace.passive, Op::template Workspace<FieldType, FieldType, reuse_target>::byte_count);
+            fused.emplace_back(field_count, [this, views, &exterior](float dt) {
+                const int n = state.current;
+                prepare_texture(views(n));
+                transport<Op, Trace, filter, time, reuse_target, false>(views(n).first, views(1 - n).second, dt, exterior);
+            });
             return field_count++;
         }
 
         template <Location site, typename Trace, Filter filter, CarrierTime time>
             requires std::same_as<typename Trace::Domain, Domain>
         MapGroup<site> add_map_group() {
-            auto& group     = groups.emplace_back();
-            group.map_bytes = MapGroup<site>::byte_count;
-            group.trace     = [this](float dt, bool forward) {
+            auto& group = groups.emplace_back();
+            group.trace = [this](float dt, bool forward) {
                 with_carrier<time>([&](auto... frames) {
-                    auto* base       = workspace.storage.data();
-                    const auto trace = [&](const auto&... rules) {
-                        Trace::template map<TraceDirection::Backward, filter>(frames..., MapGroup<site>::template view<true>(base), rules..., dt, stream);
-                        if (forward) Trace::template map<TraceDirection::Forward, filter>(frames..., MapGroup<site>::template view<true>(base + MapGroup<site>::byte_count), rules..., dt, stream);
-                    };
-                    if constexpr (periodic) trace();
-                    else trace(passive_boundary);
+                    auto* base = workspace.storage.data();
+                    Trace::template map<TraceDirection::Backward, filter>(frames..., MapGroup<site>::template view<true>(base), passive_boundary, dt, stream);
+                    if (forward) Trace::template map<TraceDirection::Forward, filter>(frames..., MapGroup<site>::template view<true>(base + MapGroup<site>::byte_count), passive_boundary, dt, stream);
                 });
             };
             return {groups.size() - 1};
         }
 
-        template <typename Op, bool reuse_target, Location site, typename Slots, typename... Args>
-        unsigned add_mapped(MapGroup<site> key, Slots& fields, Args&&... args) {
-            auto& group = groups[key.index];
-            bind_views<site>(
-                fields,
-                [this, &group](auto views, auto values) {
-                    using FieldType = typename decltype(views(0).first)::FieldType;
-                    static_assert(FieldType::ReadView::Lattice::location == site);
-                    using Work = typename Op::template Workspace<FieldType, FieldType, reuse_target>;
-                    group.forward |= Op::corrected;
-                    group.work_bytes  = std::max(group.work_bytes, Work::byte_count);
-                    group.offset      = group.map_bytes * (group.forward ? 2 : 1);
-                    workspace.passive = std::max(workspace.passive, group.offset + group.work_bytes);
-                    group.fields.emplace_back(field_count, [this, views, values](std::byte* scratch) {
-                        const int n         = state.current;
-                        auto* base          = workspace.storage.data();
-                        const auto backward = MapGroup<site>::template view<false>(base);
-                        const auto apply    = [&](const auto&... bc) {
-                            if constexpr (Op::corrected) {
-                                const auto forward = MapGroup<site>::template view<false>(base + MapGroup<site>::byte_count);
-                                Work work(scratch);
-                                Op::apply_mapped(views(n).first, views(1 - n).second, backward, forward, bc..., work, stream);
-                            } else Op::apply_mapped(views(n).first, views(1 - n).second, backward, bc..., stream);
-                        };
-                        if constexpr (periodic) apply();
-                        else {
-                            prepare_texture(views(n));
-                            apply(passive_boundary, *values);
-                        }
-                    });
-                },
-                std::forward<Args>(args)...);
+        template <typename Op, bool reuse_target, Location site, typename Slots, typename Values, typename... Textures>
+        unsigned add_mapped(MapGroup<site> key, Slots& fields, Values& exterior, const Textures&... textures) {
+            auto& group      = groups[key.index];
+            const auto views = bind_views<site>(fields, textures...);
+            using FieldType  = typename decltype(views(0).first)::FieldType;
+            static_assert(FieldType::ReadView::Lattice::location == site);
+            using Work = typename Op::template Workspace<FieldType, FieldType, reuse_target>;
+            group.forward |= Op::corrected;
+            group.work_bytes  = std::max(group.work_bytes, Work::byte_count);
+            group.offset      = MapGroup<site>::byte_count * (group.forward ? 2 : 1);
+            workspace.passive = std::max(workspace.passive, group.offset + group.work_bytes);
+            group.fields.emplace_back(field_count, [this, views, &exterior](std::byte* scratch) {
+                const int n         = state.current;
+                auto* base          = workspace.storage.data();
+                const auto backward = MapGroup<site>::template view<false>(base);
+                prepare_texture(views(n));
+                if constexpr (Op::corrected) {
+                    const auto forward = MapGroup<site>::template view<false>(base + MapGroup<site>::byte_count);
+                    Work work(scratch);
+                    Op::apply_mapped(views(n).first, views(1 - n).second, backward, forward, passive_boundary, exterior, work, stream);
+                } else Op::apply_mapped(views(n).first, views(1 - n).second, backward, passive_boundary, exterior, stream);
+            });
             return field_count++;
         }
 
         template <typename Op, Integration method, CarrierTime time, typename Slots>
         unsigned add_flux(Slots& fields, auto& exterior, Budget* budgets) {
             static_assert(std::remove_reference_t<decltype(fields[0])>::location == Location::Cell);
-            if constexpr (projected) static_assert(Pressure::Operator::accuracy == Op::divergence);
             static_assert(time != CarrierTime::Interpolated && !StageField<Slots>);
             workspace.passive = std::max(workspace.passive, Op::template byte_count<method, std::remove_reference_t<decltype(fields[0])>>(budgets != nullptr));
             fused.emplace_back(field_count, [this, &fields, &exterior, budgets](float dt) {
-                const int n = state.current;
+                const int n         = state.current;
                 const auto boundary = [&](float fraction) {
                     if constexpr (requires { exterior.interval(0.f, fraction); }) return FluxBoundary{exterior.interval(0.f, fraction).next, passive_boundary.walls};
                     else return FluxBoundary{exterior, passive_boundary.walls};
@@ -310,7 +257,7 @@ namespace pyro {
         void add_coupled(Slots& fields, auto& exterior, Budget* budgets, Terms&... terms)
             requires projected
         {
-            static_assert(Pressure::Operator::accuracy == Op::divergence && std::remove_reference_t<decltype(fields[0])>::location == Location::Cell);
+            static_assert(std::remove_reference_t<decltype(fields[0])>::location == Location::Cell);
             static_assert(integration != Integration::Midpoint || Op::limiting == FluxLimit::None);
             static_assert(StageField<Slots>);
             workspace.coupled = std::max(workspace.coupled, Op::template Workspace<std::remove_reference_t<decltype(fields[0])>>::required_bytes(budgets != nullptr));
@@ -366,7 +313,7 @@ namespace pyro {
         template <typename Slots, typename... Terms>
             requires (sizeof...(Terms) > 0)
         void add_update(Slots& fields, Terms&... terms) {
-            static_assert(detail::OnGrid<decltype(fields[0].write_view()), Domain, axes>);
+            static_assert(detail::OnGrid<decltype(fields[0].write_view()), Domain>);
             const std::array views{fields[0].write_view(), fields[1].write_view()};
             updates.emplace_back([this, views, &terms...](float dt) { ScalarUpdate::apply(views[1 - state.current], dt, stream, terms...); });
         }
@@ -439,9 +386,7 @@ namespace pyro {
             }
             const auto bytes = workspace.prepare(independent_faces, stream, pool);
             if (diffusion_bytes) diffusion_records = cuda::make_buffer<std::byte>(stream, pool.as_ref(), diffusion_bytes, cuda::no_init);
-            bool track_failures = diffusion_bytes != 0;
-            if constexpr (projected && fixed) track_failures |= !pressure.fft;
-            if (track_failures) {
+            if (diffusion_bytes || (projected && fixed)) {
                 failures         = cuda::make_buffer<ExecutionStatus>(stream, pool.as_ref(), 1, cuda::no_init);
                 const auto error = cudaMemsetAsync(failures.data(), 0, sizeof(ExecutionStatus), stream.get());
                 if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -450,14 +395,24 @@ namespace pyro {
             return bytes;
         }
 
+        void advance_async(float dt, const BoundaryValues<float>& values)
+            requires (evolution == VelocityEvolution::Advected)
+        {
+            advance(dt, values, nullptr, nullptr, false);
+        }
+        void advance_checked(float dt, const BoundaryValues<float>& values)
+            requires (evolution == VelocityEvolution::Advected)
+        {
+            advance(dt, values, nullptr, nullptr, true);
+        }
         void advance_async(float dt)
-            requires (!projected)
+            requires prescribed
         {
             advance(dt, {}, nullptr, nullptr, false);
         }
 
         void advance_checked(float dt)
-            requires (!projected)
+            requires prescribed
         {
             advance(dt, {}, nullptr, nullptr, true);
         }
@@ -469,7 +424,7 @@ namespace pyro {
         }
 
         template <typename Target>
-            requires projected && (fixed && (std::is_null_pointer_v<Target> || std::same_as<Target, typename Pressure::Expansion>) )
+            requires projected && fixed && (std::is_null_pointer_v<Target> || std::same_as<Target, typename Pressure::Expansion>)
         void advance_async(float dt, const BoundaryValues<float>& values, Target target) {
             advance(dt, values, target, nullptr, false);
         }
@@ -481,7 +436,7 @@ namespace pyro {
         }
 
         template <typename Target>
-            requires projected && (fixed && (std::is_null_pointer_v<Target> || std::same_as<Target, typename Pressure::Expansion>) )
+            requires projected && fixed && (std::is_null_pointer_v<Target> || std::same_as<Target, typename Pressure::Expansion>)
         void advance_async_with_rhs(float dt, const BoundaryValues<float>& values, typename Project::Potential& rhs, Target target) {
             advance(dt, values, target, &rhs, false);
         }
@@ -512,12 +467,12 @@ namespace pyro {
         struct Group {
             std::function<void(float, bool)> trace;
             std::vector<std::pair<unsigned, std::function<void(std::byte*)>>> fields;
-            std::size_t map_bytes{}, work_bytes{}, offset{};
+            std::size_t work_bytes{}, offset{};
             bool forward{};
         };
 
-        const AdvectionBoundary<axes, false> passive_boundary;
-        const AdvectionBoundary<axes, true> velocity_boundary;
+        const AdvectionBoundary<false> passive_boundary;
+
         StepWorkspace workspace;
         cuda::device_memory_pool& pool;
         std::size_t diffusion_bytes{};
@@ -563,10 +518,8 @@ namespace pyro {
                     stage_index = i;
                     stage       = Stage::at(integration, i);
                     output      = (count - i) % 2 == 1 ? next : detail::intermediate_slot;
-                    if constexpr (projected) {
-                        boundary = boundary_at ? boundary_at(stage.output) : values;
-                        if (on_stage) on_stage(stage, boundary);
-                    }
+                    boundary    = boundary_at ? boundary_at(stage.output) : values;
+                    if (on_stage) on_stage(stage, boundary);
 
                     timed(
                         StepPhase::Predict,
@@ -574,6 +527,7 @@ namespace pyro {
                             predict(dt);
                             if constexpr (!mac)
                                 if (independent_faces) predict_faces(dt);
+                            if constexpr (!projected) velocity_boundary.prepare_faces(faces(output).write_view(), boundary, stream);
                         },
                         0);
                     if constexpr (projected) {
@@ -610,7 +564,7 @@ namespace pyro {
                 if (split_start) {
                     ++stage_index;
                     if constexpr (!mac)
-                        if (incremental_faces && !independent_faces) pressure.projection.template reconstruct_faces<Pressure::order, detail::Defect::Save>(velocity(next).read_view(), faces(next).write_view(), boundary, stream, nullptr);
+                        if (incremental_faces && !independent_faces) pressure.projection.template reconstruct_faces<detail::Defect::Save>(velocity(next).read_view(), faces(next).write_view(), boundary, stream, nullptr);
                     timed(StepPhase::Viscosity, [&] { velocity_diffusion(.5f * dt, checked); }, 0);
                     project(next, boundary, target, retained, pressure.guess, false, checked);
                 }
@@ -647,14 +601,14 @@ namespace pyro {
             timed(
                 StepPhase::Faces,
                 [&] {
-                    if constexpr (mac) pressure.projection.prepare_faces(faces, values, stream);
-                    else if (!initial && independent_faces) pressure.projection.prepare_faces(faces, values, stream);
-                    else if (initial || !incremental_faces) pressure.projection.template reconstruct_faces<Pressure::order, detail::Defect::Reconstruct>(velocity(slot).read_view(), faces, values, stream, nullptr);
-                    else if (input == slot) pressure.projection.template reconstruct_faces<Pressure::order, detail::Defect::Restore>(velocity(slot).read_view(), faces, values, stream, nullptr);
+                    if constexpr (mac) pressure.projection.boundary.prepare_faces(faces, values, stream);
+                    else if (!initial && independent_faces) pressure.projection.boundary.prepare_faces(faces, values, stream);
+                    else if (initial || !incremental_faces) pressure.projection.template reconstruct_faces<detail::Defect::Reconstruct>(velocity(slot).read_view(), faces, values, stream, nullptr);
+                    else if (input == slot) pressure.projection.template reconstruct_faces<detail::Defect::Restore>(velocity(slot).read_view(), faces, values, stream, nullptr);
                     else {
                         const int start    = slot == detail::split_slot ? state.current : base();
                         const auto history = detail::FaceHistory{velocity(start).read_view(), velocity(input).read_view(), this->faces(start).read_view(), this->faces(input).read_view(), slot == detail::split_slot ? 0.f : stage.blend};
-                        pressure.projection.template reconstruct_faces<Pressure::order, detail::Defect::Increment>(velocity(slot).read_view(), faces, values, stream, history);
+                        pressure.projection.template reconstruct_faces<detail::Defect::Increment>(velocity(slot).read_view(), faces, values, stream, history);
                     }
                 },
                 0);
@@ -668,7 +622,7 @@ namespace pyro {
         void correct(int slot, Status status) {
             auto faces = this->faces(slot).write_view();
             if constexpr (mac) pressure.projection.correct_faces(*pressure.op, faces, pressure.phi.read_view(), pressure.values, stream, status);
-            else pressure.projection.template correct_cells<Pressure::order>(*pressure.op, velocity(slot).write_view(), faces, pressure.phi.read_view(), pressure.values, stream, status);
+            else pressure.projection.correct_cells(*pressure.op, velocity(slot).write_view(), faces, pressure.phi.read_view(), pressure.values, stream, status);
         }
 
         template <InitialGuess guess, typename Work, typename Report, typename Bind>
@@ -762,34 +716,27 @@ namespace pyro {
             });
         }
 
-        template <Location... sites, typename Slots, typename Add, typename... Args>
-        void bind_views(Slots& fields, const Add& add, Args&&... args) {
+        template <Location... sites, typename Slots, typename... Textures>
+        static auto bind_views(Slots& fields, const Textures&... textures) {
             static_assert(!StageField<Slots>);
-            const auto bind = [&](auto values, const auto&... textures) {
-                static_assert(sizeof...(textures) <= 1);
-                const auto pair = []<typename FieldType>(FieldType& field, const auto&... handles) {
-                    static_assert(std::same_as<typename FieldType::Domain, Domain> && FieldType::periodic == axes);
-                    if constexpr (sizeof...(handles) == 0) return std::pair{field.read_view(), field.write_view()};
-                    else return std::pair{TextureSource<FieldType>{field.read_view(), handles...}, field.write_view()};
-                };
-                const auto views = [&](int slot) {
-                    if constexpr (sizeof...(sites) == 1 && std::is_void_v<typename decltype(fields[slot].read_view())::Lattice>) {
-                        constexpr auto site = (sites, ...);
-                        if constexpr (site == Location::FaceX || site == Location::EdgeX) return pair(fields[slot].x, textures[slot][0]...);
-                        else if constexpr (site == Location::FaceY || site == Location::EdgeY) return pair(fields[slot].y, textures[slot][1]...);
-                        else return pair(fields[slot].z, textures[slot][2]...);
-                    } else return pair(fields[slot], textures[slot]...);
-                };
-                if constexpr (ManagedField<Slots>) {
-                    static_assert(sizeof...(textures) == 0);
-                    add([&fields](int slot) { return std::pair{detail::transport_input(fields, slot, slot), fields[slot].write_view()}; }, values);
-                } else add([slots = std::array{views(0), views(1)}](int slot) { return slots[slot]; }, values);
+            static_assert(sizeof...(textures) <= 1);
+            const auto pair = []<typename FieldType>(FieldType& field, const auto&... handles) {
+                static_assert(std::same_as<typename FieldType::Domain, Domain>);
+                if constexpr (sizeof...(handles) == 0) return std::pair{field.read_view(), field.write_view()};
+                else return std::pair{TextureSource<FieldType>{field.read_view(), handles...}, field.write_view()};
             };
-            if constexpr (periodic) bind(nullptr, args...);
-            else {
-                const auto bounded = [&](auto& values, const auto&... textures) { bind(&values, textures...); };
-                bounded(std::forward<Args>(args)...);
-            }
+            const auto views = [&](int slot) {
+                if constexpr (sizeof...(sites) == 1 && std::is_void_v<typename decltype(fields[slot].read_view())::Lattice>) {
+                    constexpr auto site = (sites, ...);
+                    if constexpr (site == Location::FaceX || site == Location::EdgeX) return pair(fields[slot].x, textures[slot][0]...);
+                    else if constexpr (site == Location::FaceY || site == Location::EdgeY) return pair(fields[slot].y, textures[slot][1]...);
+                    else return pair(fields[slot].z, textures[slot][2]...);
+                } else return pair(fields[slot], textures[slot]...);
+            };
+            if constexpr (ManagedField<Slots>) {
+                static_assert(sizeof...(textures) == 0);
+                return [&fields](int slot) { return std::pair{detail::transport_input(fields, slot, slot), fields[slot].write_view()}; };
+            } else return [slots = std::array{views(0), views(1)}](int slot) { return slots[slot]; };
         }
 
         template <typename Views>
@@ -818,23 +765,19 @@ namespace pyro {
             else launch(state.face[n].read_view(), state.face[1 - n].read_view());
         }
 
-        template <typename Op, typename Trace, Filter filter, CarrierTime time, bool reuse, bool velocity, typename Source, typename Target, typename... Values>
-        void transport(Source src, Target dst, float dt, const Values&... values) {
+        template <typename Op, typename Trace, Filter filter, CarrierTime time, bool reuse, bool velocity, typename Source, typename Target, typename Values>
+        void transport(Source src, Target dst, float dt, const Values& values) {
             const auto run = [&](auto... frames) {
-                const auto apply = [&](const auto&... boundary) {
+                const auto apply = [&](const auto& rules, const auto& data) {
                     if constexpr (Op::corrected) {
                         typename Op::template Workspace<typename Target::FieldType, typename Target::FieldType, reuse> work(workspace.storage.data());
-                        Op::template apply<Trace, filter>(src, dst, frames..., boundary..., work, dt, stream);
-                    } else Op::template apply<Trace, filter>(src, dst, frames..., boundary..., dt, stream);
+                        Op::template apply<Trace, filter>(src, dst, frames..., rules, data, work, dt, stream);
+                    } else Op::template apply<Trace, filter>(src, dst, frames..., rules, data, dt, stream);
                 };
-                if constexpr (periodic) apply();
-                else if constexpr (velocity) {
-                    const auto at_stage = [this](const auto& value) {
-                        if constexpr (integration == Integration::Midpoint && requires { value.interval(0.f, 1.f); }) return value.interval(0.f, stage.output);
-                        else return value;
-                    };
-                    apply(velocity_boundary, at_stage(values)...);
-                } else apply(passive_boundary, values...);
+                if constexpr (velocity) {
+                    if constexpr (integration == Integration::Midpoint && requires { values.interval(0.f, 1.f); }) apply(velocity_boundary, values.interval(0.f, stage.output));
+                    else apply(velocity_boundary, values);
+                } else apply(passive_boundary, values);
             };
             if constexpr (velocity) run(faces(input).read_view());
             else with_carrier<time>(run);

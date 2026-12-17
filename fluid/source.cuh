@@ -1,8 +1,8 @@
 #ifndef PYRO_FLUID_SOURCE_CUH
 #define PYRO_FLUID_SOURCE_CUH
-#include "types.cuh"
 #include "../grid/boundary.cuh"
 #include "../numerics/transfer.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <cmath>
 #include <concepts>
@@ -97,18 +97,17 @@ namespace pyro {
             }
         }
 
-        template <typename Lattice, int order, typename Input>
+        template <typename Lattice, typename Input>
         __device__ float source_value(const Input& input, int3 index) {
             if constexpr (std::same_as<Input, float>) return input;
             else if constexpr (requires { typename Input::FieldType; }) {
-                static_assert(std::same_as<typename Lattice::Domain, typename Input::FieldType::Domain> && Input::FieldType::periodic == Lattice::periodic);
-                static_assert(order == 2 || Lattice::periodic == PeriodicAxes::XYZ);
+                static_assert(std::same_as<typename Lattice::Domain, typename Input::FieldType::Domain>);
                 if constexpr (Input::Lattice::location == Lattice::location) return input.load(index);
                 else {
                     Boundary<float> boundary{};
                     constexpr auto clamp = Extension::Clamp;
                     boundary.extension   = {clamp, clamp, clamp, clamp, clamp, clamp};
-                    return Transfer<order>::template at<Lattice::location>(input, index, boundary, BoundaryValues<float>{});
+                    return Transfer<2>::template at<Lattice::location>(input, index, boundary, BoundaryValues<float>{});
                 }
             } else return input(Lattice::Domain::template index_to_world<Lattice::location>(index));
         }
@@ -137,8 +136,8 @@ namespace pyro {
         __device__ float derivative(int3 index, float q) const
             requires (mode == SourceMode::Add || mode == SourceMode::Relax || mode == SourceMode::Multiply)
         {
-            const float w = detail::source_value<Lattice, 2>(mask, index);
-            const float s = detail::source_value<Lattice, 2>(value, index);
+            const float w = detail::source_value<Lattice>(mask, index);
+            const float s = detail::source_value<Lattice>(value, index);
             if constexpr (mode == SourceMode::Add) return w * s;
             if constexpr (mode == SourceMode::Relax) return rate * w * (s - q);
             else return w * s * q;
@@ -146,9 +145,9 @@ namespace pyro {
 
         template <typename Lattice>
         __device__ float apply(int3 index, float q, float dt) const {
-            const float w = detail::source_value<Lattice, 2>(mask, index);
+            const float w = detail::source_value<Lattice>(mask, index);
             if (w == 0.f) return q;
-            const float s = detail::source_value<Lattice, 2>(value, index);
+            const float s = detail::source_value<Lattice>(value, index);
             if constexpr (mode == SourceMode::Add) return fmaf(dt * w, s, q);
             if constexpr (mode == SourceMode::Replace) return w == 1.f ? s : fmaf(w, s - q, q);
             if constexpr (mode == SourceMode::Maximum) return fmaf(w, fmaxf(q, s) - q, q);

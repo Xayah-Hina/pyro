@@ -119,12 +119,11 @@ namespace pyro::usd {
             return t;
         }
 
-        std::optional<DiffusionConfig> diffusion(const pxr::UsdPrim& owner, const char* name, const DomainConfig& grid, bool velocity) {
+        std::optional<DiffusionConfig> diffusion(const pxr::UsdPrim& owner, const char* name, bool velocity) {
             DiffusionConfig data{};
             const auto prim = owner.GetChild(pxr::TfToken(name));
             if (!read_value<bool>(prim, "pyro:enabled")) return std::nullopt;
             data.method       = choice<DiffusionMethod>(prim, "pyro:method", {{"explicit", DiffusionMethod::Explicit}, {"backward_euler", DiffusionMethod::BackwardEuler}, {"crank_nicolson", DiffusionMethod::CrankNicolson}});
-            data.order        = read_value<int>(prim, "pyro:order");
             const bool staged = choice<bool>(prim, "pyro:placement", {{"stage", true}, {"split", false}});
             if (!staged) data.splitting = choice<Splitting>(prim, "pyro:splitting", {{"lie", Splitting::Lie}, {"strang", Splitting::Strang}});
             data.coefficient = track<float>(prim, "pyro:coefficient");
@@ -137,7 +136,6 @@ namespace pyro::usd {
             }
             if (!velocity)
                 for (unsigned i = 0; i < 6; ++i) {
-                    if (int(grid.axes) & (1 << (i / 2))) continue;
                     const auto key    = std::string("pyro:boundary:") + faces[i];
                     data.condition[i] = choice<Condition>(prim, key, {{"dirichlet", Condition::Dirichlet}, {"neumann", Condition::Neumann}, {"robin", Condition::Robin}});
                     if (data.condition[i] == Condition::Robin) {
@@ -227,7 +225,6 @@ namespace pyro::usd {
         grid.geometry.resolution = {n[0], n[1], n[2]};
         grid.geometry.origin     = vector3(read_value<pxr::GfVec3d>(domain, "pyro:origin"));
         grid.geometry.extent     = vector3(read_value<pxr::GfVec3d>(domain, "pyro:extent"));
-        grid.axes                = choice<PeriodicAxes>(domain, "pyro:periodic_axes", {{"none", PeriodicAxes::None}, {"x", PeriodicAxes::X}, {"y", PeriodicAxes::Y}, {"z", PeriodicAxes::Z}, {"xy", PeriodicAxes::XY}, {"xz", PeriodicAxes::XZ}, {"yz", PeriodicAxes::YZ}, {"xyz", PeriodicAxes::XYZ}});
         const auto time          = domain.GetChild(pxr::TfToken("Time"));
         auto& clock              = config.time;
         clock.integration        = integration(time);
@@ -249,14 +246,12 @@ namespace pyro::usd {
         if (v.layout == VectorLayout::Cell) {
             v.packed     = read_value<bool>(velocity, "pyro:packed");
             v.prediction = choice<Prediction>(velocity, "pyro:face_prediction", {{"reconstruct", Prediction::Reconstruct}, {"incremental", Prediction::Incremental}, {"independent", Prediction::Independent}});
-            v.transfer   = read_value<int>(velocity, "pyro:transfer_order");
         }
         if (v.evolution != VelocityEvolution::Prescribed) {
             if (choice<bool>(velocity, "pyro:transport", {{"characteristic", false}, {"flux", true}})) v.transport = momentum(velocity);
             else v.transport = characteristic(velocity, CarrierTime::Old);
         }
         for (unsigned i = 0; i < 6; ++i) {
-            if (int(grid.axes) & (1 << (i / 2))) continue;
             auto& f        = grid.boundaries[i];
             const auto key = std::string("pyro:boundary:") + faces[i];
             f.kind         = choice<FlowCondition>(domain, key, {{"slip_wall", FlowCondition::SlipWall}, {"normal_velocity", FlowCondition::NormalVelocity}, {"pressure_dirichlet", FlowCondition::PressureDirichlet}, {"pressure_neumann", FlowCondition::PressureNeumann}, {"pressure_robin", FlowCondition::PressureRobin}});
@@ -268,12 +263,11 @@ namespace pyro::usd {
             f.value    = track<float>(domain, key + ":value");
             f.velocity = track<std::array<float, 3>>(velocity, std::string("pyro:exterior:") + faces[i]);
         }
-        v.viscosity       = diffusion(velocity, "Viscosity", grid, true);
+        v.viscosity       = diffusion(velocity, "Viscosity", true);
         const auto p      = domain.GetChild(pxr::TfToken("Pressure"));
         const auto solver = token(p, "pyro:solver");
         if (solver != "none") {
             auto& pressure         = config.pressure.emplace();
-            pressure.stencil       = choice<PoissonStencil>(p, "pyro:stencil", {{"div_grad_2", PoissonStencil::Second}, {"div_grad_4", PoissonStencil::DivGrad4}});
             const auto coefficient = token(p, "pyro:coefficient");
             if (coefficient == "constant") pressure.coefficient = read_value<float>(p, "pyro:beta");
             else if (coefficient == "faces") {
@@ -285,31 +279,28 @@ namespace pyro::usd {
             else if (expansion == "field") pressure.expansion = samples(p, "pyro:expansion_values");
             else if (expansion != "none") throw std::runtime_error("Unsupported expansion: " + expansion);
             pressure.project_initial = read_value<bool>(p, "pyro:project_initial");
-            if (solver != "fft") {
-                auto& iteration  = pressure.iteration.emplace();
-                const auto guess = [&](const char* key) { return choice<InitialGuess>(p, key, {{"zero", InitialGuess::Zero}, {"existing", InitialGuess::Existing}}); };
-                iteration.guess  = guess("pyro:initial_guess");
-                if (pressure.project_initial) pressure.first = guess("pyro:first_guess");
-                if ((pressure.project_initial ? pressure.first : iteration.guess) == InitialGuess::Existing) pressure.potential = samples(p, "pyro:potential");
-                iteration.reduction  = precision(p, "pyro:reduction");
-                iteration.iterations = read_value<int>(p, solver == "mg" ? "pyro:cycles" : "pyro:iterations");
-                if (choice<bool>(p, "pyro:control", {{"fixed", false}, {"tolerance", true}})) iteration.tolerance = ToleranceConfig{read_value<double>(p, "pyro:absolute_tolerance"), read_value<double>(p, "pyro:relative_tolerance"), read_value<int>(p, "pyro:check_interval")};
-                if (solver != "mg") {
-                    auto& k   = iteration.algorithm.emplace<KrylovConfig>();
-                    k.method  = choice<KrylovMethod>(p, "pyro:solver", {{"cg", KrylovMethod::CG}, {"diagonal_pcg", KrylovMethod::DiagonalPCG}, {"cached_diagonal_pcg", KrylovMethod::CachedDiagonalPCG}, {"mgpcg", KrylovMethod::MGPCG}});
-                    k.restart = read_value<int>(p, "pyro:restart_interval");
-                }
-                if (solver == "mg" || solver == "mgpcg") {
-                    auto& m         = solver == "mg" ? iteration.algorithm.emplace<MultigridConfig>() : std::get<KrylovConfig>(iteration.algorithm).multigrid.emplace();
-                    const auto mg   = p.GetChild(pxr::TfToken("Multigrid"));
-                    m.levels        = read_value<int>(mg, "pyro:levels");
-                    m.interpolation = choice<IntergridMethod>(mg, "pyro:interpolation", {{"constant", IntergridMethod::PiecewiseConstant}, {"trilinear", IntergridMethod::Trilinear}});
-                    m.smoother      = choice<RelaxationMethod>(mg, "pyro:smoother", {{"weighted_jacobi", RelaxationMethod::WeightedJacobi}, {"red_black_gs", RelaxationMethod::RedBlackGaussSeidel}, {"red_black_sor", RelaxationMethod::RedBlackSOR}});
-                    m.reduction     = solver == "mgpcg" ? precision(mg, "pyro:reduction") : iteration.reduction;
-                    m.sweeps        = read_value<int>(mg, "pyro:sweeps");
-                    m.coarse_steps  = read_value<int>(mg, "pyro:coarse_steps");
-                    if (m.smoother != RelaxationMethod::RedBlackGaussSeidel) m.omega = read_value<float>(mg, "pyro:omega");
-                }
+            const auto guess         = [&](const char* key) { return choice<InitialGuess>(p, key, {{"zero", InitialGuess::Zero}, {"existing", InitialGuess::Existing}}); };
+            pressure.guess           = guess("pyro:initial_guess");
+            if (pressure.project_initial) pressure.first_guess = guess("pyro:first_guess");
+            if ((pressure.project_initial ? pressure.first_guess : pressure.guess) == InitialGuess::Existing) pressure.potential = samples(p, "pyro:potential");
+            pressure.reduction  = precision(p, "pyro:reduction");
+            pressure.iterations = read_value<int>(p, solver == "mg" ? "pyro:cycles" : "pyro:iterations");
+            if (choice<bool>(p, "pyro:control", {{"fixed", false}, {"tolerance", true}})) pressure.tolerance = ToleranceConfig{read_value<double>(p, "pyro:absolute_tolerance"), read_value<double>(p, "pyro:relative_tolerance"), read_value<int>(p, "pyro:check_interval")};
+            if (solver != "mg") {
+                auto& k   = pressure.algorithm.emplace<KrylovConfig>();
+                k.method  = choice<KrylovMethod>(p, "pyro:solver", {{"cg", KrylovMethod::CG}, {"diagonal_pcg", KrylovMethod::DiagonalPCG}, {"cached_diagonal_pcg", KrylovMethod::CachedDiagonalPCG}, {"mgpcg", KrylovMethod::MGPCG}});
+                k.restart = read_value<int>(p, "pyro:restart_interval");
+            }
+            if (solver == "mg" || solver == "mgpcg") {
+                auto& m         = solver == "mg" ? pressure.algorithm.emplace<MultigridConfig>() : std::get<KrylovConfig>(pressure.algorithm).multigrid.emplace();
+                const auto mg   = p.GetChild(pxr::TfToken("Multigrid"));
+                m.levels        = read_value<int>(mg, "pyro:levels");
+                m.interpolation = choice<IntergridMethod>(mg, "pyro:interpolation", {{"constant", IntergridMethod::PiecewiseConstant}, {"trilinear", IntergridMethod::Trilinear}});
+                m.smoother      = choice<RelaxationMethod>(mg, "pyro:smoother", {{"weighted_jacobi", RelaxationMethod::WeightedJacobi}, {"red_black_gs", RelaxationMethod::RedBlackGaussSeidel}, {"red_black_sor", RelaxationMethod::RedBlackSOR}});
+                m.reduction     = solver == "mgpcg" ? precision(mg, "pyro:reduction") : pressure.reduction;
+                m.sweeps        = read_value<int>(mg, "pyro:sweeps");
+                m.coarse_steps  = read_value<int>(mg, "pyro:coarse_steps");
+                if (m.smoother != RelaxationMethod::RedBlackGaussSeidel) m.omega = read_value<float>(mg, "pyro:omega");
             }
         }
         const auto fields = domain.GetChild(pxr::TfToken("Fields"));
@@ -360,24 +351,21 @@ namespace pyro::usd {
                 t.carrier = carrier;
                 if (!coupled) t.integration = integration(prim);
                 t.scheme = momentum(prim);
-                t.faces  = choice<FaceIntegration>(prim, "pyro:face_integration", {{"product", FaceIntegration::Product}, {"transverse", FaceIntegration::Transverse}});
                 t.limit  = choice<FluxLimit>(prim, "pyro:limiter", {{"none", FluxLimit::None}, {"positive", FluxLimit::Positive}, {"bounded", FluxLimit::Bounded}});
-                t.order  = read_value<int>(prim, "pyro:divergence_order");
             } else field.transport = characteristic(prim, carrier);
             if (choice<bool>(prim, "pyro:dissipation", {{"none", false}, {"exponential", true}})) {
                 field.half_life   = track<float>(prim, "pyro:half_life");
                 field.decay_phase = phase(prim, "pyro:decay_phase", false);
             }
             for (unsigned i = 0; i < 6; ++i)
-                if (!(int(grid.axes) & (1 << (i / 2))) && grid.boundaries[i].kind != FlowCondition::SlipWall) field.exterior[i] = track<std::array<float, 4>>(prim, std::string("pyro:exterior:") + faces[i]);
-            field.diffusion = diffusion(prim, "Diffusion", grid, false);
+                if (grid.boundaries[i].kind != FlowCondition::SlipWall) field.exterior[i] = track<std::array<float, 4>>(prim, std::string("pyro:exterior:") + faces[i]);
+            field.diffusion = diffusion(prim, "Diffusion", false);
         }
         const auto lift = domain.GetChild(pxr::TfToken("Buoyancy"));
         if (read_value<bool>(lift, "pyro:enabled")) {
             auto& b          = config.buoyancy.emplace();
             b.spec.mode      = choice<BuoyancyMode>(lift, "pyro:mode", {{"combined", BuoyancyMode::Combined}, {"smoke", BuoyancyMode::Smoke}, {"temperature", BuoyancyMode::Temperature}});
             b.spec.direction = choice<ForceDirection>(lift, "pyro:direction", {{"x", ForceDirection::X}, {"y", ForceDirection::Y}, {"z", ForceDirection::Z}, {"vector", ForceDirection::Vector}});
-            b.spec.order     = read_value<int>(lift, "pyro:order");
             b.phase          = phase(lift, "pyro:phase", true);
             if (b.spec.direction == ForceDirection::Vector) b.up = track<std::array<float, 3>>(lift, "pyro:up");
             if (b.spec.mode != BuoyancyMode::Temperature) {

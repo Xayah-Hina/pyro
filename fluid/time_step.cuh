@@ -17,9 +17,9 @@ namespace pyro {
         bool unsplit{};
     };
 
-    template <typename Faces, bool dual, int divergence_order>
+    template <typename Faces, bool dual>
     struct TimeStep {
-        using Cell = Field<typename Faces::Domain, FP32, Location::Cell, Storage::Linear, Faces::periodic, NoGhost>;
+        using Cell = Field<typename Faces::Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
 
         TimeStep(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : stream(stream),
@@ -68,11 +68,6 @@ namespace pyro {
                     const float a = Interface<Lattice, axis>::velocity(faces, p) / FieldAxis<Lattice, axis>::spacing;
                     const float b = Interface<Lattice, axis>::velocity(faces, Interface<Lattice, axis>::right(p)) / FieldAxis<Lattice, axis>::spacing;
                     if constexpr (Lattice::location == Location::Cell) rates.displacement = fmaxf(rates.displacement, fmaxf(fabsf(a), fabsf(b)));
-                    if constexpr (Lattice::location == Location::Cell && divergence_order != 2) {
-                        const float lo = Interface<Lattice, axis>::template speed<divergence_order>(faces, p, 0u);
-                        const float hi = Interface<Lattice, axis>::template speed<divergence_order>(faces, Interface<Lattice, axis>::right(p), 0u);
-                        return (fmaxf(-lo, 0.f) + fmaxf(hi, 0.f)) / FieldAxis<Lattice, axis>::spacing;
-                    }
                     return (fmaxf(-a, 0.f) + fmaxf(b, 0.f)) / ControlVolume<Lattice>::template fraction<axis>(p);
                 };
                 const float x = part.template operator()<Axis::X>();

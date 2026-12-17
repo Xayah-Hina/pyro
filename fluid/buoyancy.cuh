@@ -1,13 +1,12 @@
 #ifndef PYRO_FLUID_BUOYANCY_CUH
 #define PYRO_FLUID_BUOYANCY_CUH
-#include "types.cuh"
 #include "force.cuh"
 #include "state.cuh"
+#include "types.cuh"
 #include <cstddef>
 
 namespace pyro {
-    template <BuoyancyMode mode, ForceDirection direction, int order>
-        requires (order == 2 || order == 4)
+    template <BuoyancyMode mode, ForceDirection direction>
     struct Buoyancy {
         float heat_lift, smoke_weight;
         float3 up{0.f, 1.f, 0.f};
@@ -25,8 +24,8 @@ namespace pyro {
             template <typename Lattice, Axis axis>
             __device__ float apply(int3 index, float u, float dt) const {
                 float a = 0.f;
-                if constexpr (mode != BuoyancyMode::Smoke) a = heat_lift * detail::source_value<Lattice, order>(temperature, index);
-                if constexpr (mode != BuoyancyMode::Temperature) a = fmaf(-smoke_weight, detail::source_value<Lattice, order>(smoke, index), a);
+                if constexpr (mode != BuoyancyMode::Smoke) a = heat_lift * detail::source_value<Lattice>(temperature, index);
+                if constexpr (mode != BuoyancyMode::Temperature) a = fmaf(-smoke_weight, detail::source_value<Lattice>(smoke, index), a);
                 if constexpr (direction == ForceDirection::Vector) a *= FieldAxis<Lattice, axis>::component(up);
                 return fmaf(dt, a, u);
             }

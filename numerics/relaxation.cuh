@@ -1,7 +1,7 @@
 #ifndef PYRO_NUMERICS_RELAXATION_CUH
 #define PYRO_NUMERICS_RELAXATION_CUH
-#include "types.cuh"
 #include "poisson.cuh"
+#include "types.cuh"
 #include <concepts>
 #include <cuda/stream>
 #include <type_traits>
@@ -12,16 +12,13 @@ namespace pyro {
 
     namespace detail {
         template <typename View, typename Op>
-        concept RelaxationInput = PoissonCell<View, typename Op::Domain, Op::periodic, false>;
+        concept RelaxationInput = PoissonCell<View, typename Op::Domain, false>;
 
         template <typename Field, typename Op>
         concept RelaxationField = requires(Field& field) {
             { field.read_view() } -> RelaxationInput<Op>;
-            { field.write_view() } -> PoissonCell<typename Op::Domain, Op::periodic, true>;
+            { field.write_view() } -> PoissonCell<typename Op::Domain, true>;
         };
-
-        template <typename Op>
-        concept RedBlackOperator = (Op::stencil == PoissonStencil::Second) && (!(static_cast<int>(Op::periodic) & 1) || Op::Domain::resolution.x == 1 || Op::Domain::resolution.x % 2 == 0) && (!(static_cast<int>(Op::periodic) & 2) || Op::Domain::resolution.y == 1 || Op::Domain::resolution.y % 2 == 0) && (!(static_cast<int>(Op::periodic) & 4) || Op::Domain::resolution.z == 1 || Op::Domain::resolution.z % 2 == 0);
 
         template <ColorMapping mapping, bool zero_center, bool zero_neighbors, typename Scheme, typename Op, typename Rhs, typename Read, typename Write, typename Inverse, typename Guard>
         __global__ void relax_cells(Scheme scheme, Op op, Rhs rhs, Read src, Write dst, int color, Inverse inverse, Guard enabled) {
@@ -73,8 +70,8 @@ namespace pyro {
             requires weighted
             : omega(omega) {}
 
-        template <bool zero, SweepOrder order, ColorMapping mapping, typename Op, detail::PoissonRhs<typename Op::Domain, Op::periodic> Rhs, detail::RelaxationInput<Op> Read, detail::PoissonCell<typename Op::Domain, Op::periodic, true> Write, typename Inverse, typename Guard>
-            requires (jacobi || (detail::RedBlackOperator<Op> && std::same_as<typename Read::FieldType, typename Write::FieldType>) ) && (std::is_null_pointer_v<Inverse> || (!zero && detail::RelaxationInput<Inverse, Op>) )
+        template <bool zero, SweepOrder order, ColorMapping mapping, typename Op, detail::PoissonRhs<typename Op::Domain> Rhs, detail::RelaxationInput<Op> Read, detail::PoissonCell<typename Op::Domain, true> Write, typename Inverse, typename Guard>
+            requires (jacobi || (std::same_as<typename Read::FieldType, typename Write::FieldType>) ) && (std::is_null_pointer_v<Inverse> || (!zero && detail::RelaxationInput<Inverse, Op>) )
         void sweep(const Op& op, Rhs rhs, Read src, Write dst, cuda::stream_ref stream, Inverse inverse, Guard enabled) const {
             constexpr auto n      = Op::Domain::resolution;
             constexpr auto block  = Block3D<32, 4, 2>::threads;
@@ -102,7 +99,7 @@ namespace pyro {
             return current;
         }
 
-        template <SweepOrder order, ColorMapping mapping, detail::RedBlackOperator Op, detail::RelaxationInput<Op> Rhs, detail::RelaxationField<Op> Field, detail::RelaxationInput<Op>... Inverse>
+        template <SweepOrder order, ColorMapping mapping, typename Op, detail::RelaxationInput<Op> Rhs, detail::RelaxationField<Op> Field, detail::RelaxationInput<Op>... Inverse>
             requires (!jacobi) && (sizeof...(Inverse) <= 1)
         void run(const Op& op, Rhs rhs, Field& solution, int sweeps, cuda::stream_ref stream, Inverse... inverse) const {
             const auto src = solution.read_view();

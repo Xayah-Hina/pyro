@@ -28,7 +28,7 @@ namespace pyro {
     template <typename Domain, typename T, int threads, unsigned block_limit>
         requires (std::same_as<T, double> || std::same_as<T, float>)
     struct CellMean {
-        static constexpr unsigned count            = Domain::template index_box<Location::Cell>(PeriodicAxes::None).size();
+        static constexpr unsigned count            = Domain::template index_box<Location::Cell>().size();
         using Reduce                               = TransformReduce<count, threads, block_limit>;
         static constexpr std::size_t scratch_bytes = Reduce::template byte_count<T>;
 
