@@ -1,12 +1,11 @@
 #ifndef PYRO_NUMERICS_INTERPOLATION_CUH
 #define PYRO_NUMERICS_INTERPOLATION_CUH
+#include "transport_types.cuh"
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda_runtime.h>
 
 namespace pyro {
-    enum struct Filter : unsigned char { Nearest, Trilinear, CatmullRom, MonotoneCubic };
-
     template <Filter filter>
     struct Interpolation {
         static constexpr int lower = filter == Filter::CatmullRom || filter == Filter::MonotoneCubic ? 1 : 0;

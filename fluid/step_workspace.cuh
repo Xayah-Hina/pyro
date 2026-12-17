@@ -16,7 +16,7 @@ namespace pyro {
 
         std::size_t prepare(bool independent, cuda::stream_ref stream, cuda::device_memory_pool& pool) {
             const auto bytes = std::max({velocity, faces, force, coupled, passive, projection, diffusion, independent ? face_viscosity : 0});
-            storage          = cuda::make_buffer<std::byte>(stream, pool.as_ref(), bytes, cuda::no_init);
+            if (bytes) storage = cuda::make_buffer<std::byte>(stream, pool.as_ref(), bytes, cuda::no_init);
             return bytes;
         }
     };

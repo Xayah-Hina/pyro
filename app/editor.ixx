@@ -6,6 +6,7 @@ export module app.editor;
 
 import std;
 import vulkan;
+import app.scene;
 import app.device;
 import app.volume;
 import app.renderer;
@@ -13,7 +14,10 @@ import app.hud;
 
 export namespace pyro::app {
     struct Editor {
-        Editor() {
+        Editor(Simulation& simulation, const Scene& scene)
+            : simulation(simulation),
+              scene(scene),
+              camera(scene.camera) {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             const WNDCLASSW type{.lpfnWndProc = events, .hInstance = GetModuleHandleW(nullptr), .hCursor = LoadCursorW(nullptr, IDC_ARROW), .hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)), .lpszClassName = L"PyroEditor"};
             if (!RegisterClassW(&type)) throw std::system_error(GetLastError(), std::system_category());
@@ -35,17 +39,14 @@ export namespace pyro::app {
 
         ~Editor() { DestroyWindow(window); }
 
-        void run(std::span<wchar_t*> args) {
-            const auto grid = Volume::select(args);
-            Device device(grid.uuid, true);
+        void run() {
+            Device device(simulation.uuid, true);
             auto surface = device.instance.createWin32SurfaceKHR({.hinstance = GetModuleHandleW(nullptr), .hwnd = window});
             if (!device.physical.getSurfaceSupportKHR(device.family, *surface)) throw std::runtime_error("Queue cannot present");
 
-            Volume volume(device, grid);
-            Renderer renderer(device, volume, initial_size);
-            camera = renderer.camera;
-            CudaVolume::Metrics metrics{};
-            Hud hud(device);
+            Volume volume(device, scene.simulation.domain.resolution[0], true);
+            Renderer renderer(device, volume, scene.simulation.domain, initial_size);
+            Hud hud(device, scene);
             hud.bind(*renderer.color->view);
 
             vk::raii::SwapchainKHR chain{nullptr};
@@ -55,105 +56,111 @@ export namespace pyro::app {
             auto fence    = device.logical.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
             auto command  = device.command();
 
-            volume.run(
-                [&](const auto& publish) {
-                    try {
-                        while (running) {
-                            MSG message;
-                            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-                                TranslateMessage(&message);
-                                DispatchMessageW(&message);
-                            }
-                            if (!running) break;
-                            if (minimized || (paused && !redraw && !resized)) {
-                                WaitMessage();
-                                continue;
-                            }
-
-                            if (resized || !*chain) {
-                                device.queue.waitIdle();
-                                const auto caps   = device.physical.getSurfaceCapabilitiesKHR(*surface);
-                                const auto extent = caps.currentExtent;
-                                if (!extent.width || !extent.height) {
-                                    minimized = true;
-                                    continue;
-                                }
-                                auto count = caps.minImageCount + 1;
-                                if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
-                                chain  = device.logical.createSwapchainKHR({.surface = *surface, .minImageCount = count, .imageFormat = vk::Format::eB8G8R8A8Unorm, .imageColorSpace = vk::ColorSpaceKHR::eSrgbNonlinear, .imageExtent = extent, .imageArrayLayers = 1, .imageUsage = vk::ImageUsageFlagBits::eTransferDst, .preTransform = caps.currentTransform, .compositeAlpha = vk::CompositeAlphaFlagBitsKHR::eOpaque, .presentMode = vk::PresentModeKHR::eFifo, .clipped = true, .oldSwapchain = *chain});
-                                images = chain.getImages();
-                                finished.clear();
-                                for (std::size_t i = 0; i < images.size(); ++i) finished.push_back(device.logical.createSemaphore({}));
-                                if (extent != renderer.size) {
-                                    renderer.resize(extent);
-                                    hud.bind(*renderer.color->view);
-                                }
-                                restart = true;
-                                resized = false;
-                            }
-
-                            if ((!paused || !volume.ready) && renderer.visible == volume.ready) volume.publish(publish, paused ? 0u : 1u);
-                            const auto completed = device.logical.waitForFences(*fence, true, ~std::uint64_t{});
-                            if (completed != vk::Result::eSuccess) throw std::runtime_error("Render fence failed");
-                            hud.collect(std::exchange(restart, false));
-
-                            try {
-                                const auto [result, index] = chain.acquireNextImage(~std::uint64_t{}, *acquired);
-                                if (result == vk::Result::eSuboptimalKHR) resized = true;
-                                command.reset();
-                                command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-                                renderer.camera = camera;
-                                hud.prepare(*command, GetDpiForWindow(window), grid, metrics, paused);
-                                const auto margin = static_cast<LONG>(hud.geometry.margin);
-                                drag              = {margin, margin, margin + static_cast<LONG>(hud.extent.width), margin + static_cast<LONG>(hud.extent.height)};
-
-                                if (!paused) {
-                                    command.resetQueryPool(*hud.queries, 0, 2);
-                                    command.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *hud.queries, 0);
-                                }
-                                renderer.render(*command, Output::OpaqueBlack);
-                                const vk::MemoryBarrier2 ready{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader, .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite, .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands, .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eShaderStorageWrite};
-                                command.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &ready});
-                                if (!paused) command.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, *hud.queries, 1);
-                                hud.draw(*command);
-
-                                renderer.prepare_transfer(*command);
-                                constexpr auto blit   = vk::PipelineStageFlagBits2::eBlit;
-                                constexpr auto write  = vk::AccessFlagBits2::eTransferWrite;
-                                constexpr auto target = vk::ImageLayout::eTransferDstOptimal;
-                                Image::barrier(*command, images[index], vk::ImageLayout::eUndefined, target, blit, {}, blit, write, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);
-                                constexpr vk::ImageSubresourceLayers layer{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1};
-                                const vk::Offset3D end{static_cast<int>(renderer.size.width), static_cast<int>(renderer.size.height), 1};
-                                vk::ImageBlit region{.srcSubresource = layer, .dstSubresource = layer};
-                                region.srcOffsets[1] = region.dstOffsets[1] = end;
-                                command.blitImage(*renderer.color->image, vk::ImageLayout::eTransferSrcOptimal, images[index], target, region, vk::Filter::eNearest);
-                                Image::barrier(*command, images[index], target, vk::ImageLayout::ePresentSrcKHR, blit, write, {}, {}, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);
-                                command.end();
-
-                                const vk::SemaphoreSubmitInfo waits[]{{.semaphore = *volume.timeline, .value = volume.ready, .stageMask = vk::PipelineStageFlagBits2::eAllCommands}, {.semaphore = *acquired, .stageMask = blit}};
-                                const vk::CommandBufferSubmitInfo submit{.commandBuffer = *command};
-                                const vk::SemaphoreSubmitInfo signal{.semaphore = *finished[index], .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
-                                device.logical.resetFences(*fence);
-                                device.queue.submit2(vk::SubmitInfo2{.waitSemaphoreInfoCount = std::size(waits), .pWaitSemaphoreInfos = waits, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal}, *fence);
-                                const auto presented = device.queue.presentKHR({.waitSemaphoreCount = 1, .pWaitSemaphores = &*finished[index], .swapchainCount = 1, .pSwapchains = &*chain, .pImageIndices = &index});
-                                if (presented == vk::Result::eSuboptimalKHR) resized = true;
-                                if (!paused) hud.presented(metrics);
-                                redraw = false;
-                            } catch (const vk::OutOfDateKHRError&) {
-                                resized = true;
-                            }
-                        }
-                    } catch (...) {
-                        device.queue.waitIdle();
-                        throw;
+            try {
+                while (running) {
+                    MSG message;
+                    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
                     }
-                    device.queue.waitIdle();
-                },
-                &metrics);
+                    if (!running) break;
+                    if (minimized || (paused && !redraw && !resized)) {
+                        WaitMessage();
+                        continue;
+                    }
+
+                    if (resized || !*chain) {
+                        device.queue.waitIdle();
+                        const auto caps   = device.physical.getSurfaceCapabilitiesKHR(*surface);
+                        const auto extent = caps.currentExtent;
+                        if (!extent.width || !extent.height) {
+                            minimized = true;
+                            continue;
+                        }
+                        auto count = caps.minImageCount + 1;
+                        if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
+                        chain  = device.logical.createSwapchainKHR({.surface = *surface, .minImageCount = count, .imageFormat = vk::Format::eB8G8R8A8Unorm, .imageColorSpace = vk::ColorSpaceKHR::eSrgbNonlinear, .imageExtent = extent, .imageArrayLayers = 1, .imageUsage = vk::ImageUsageFlagBits::eTransferDst, .preTransform = caps.currentTransform, .compositeAlpha = vk::CompositeAlphaFlagBitsKHR::eOpaque, .presentMode = vk::PresentModeKHR::eFifo, .clipped = true, .oldSwapchain = *chain});
+                        images = chain.getImages();
+                        finished.clear();
+                        for (std::size_t i = 0; i < images.size(); ++i) finished.push_back(device.logical.createSemaphore({}));
+                        if (extent != renderer.size) {
+                            renderer.resize(extent);
+                            hud.bind(*renderer.color->view);
+                        }
+                        restart = true;
+                        resized = false;
+                    }
+
+                    const bool publish = (!paused || !volume.ready) && volume.submitted == volume.ready;
+                    if (publish) {
+                        simulation.advance(paused ? 0u : 1u);
+                        volume.publish(simulation.stream, simulation.fields[scene.field][simulation.current]);
+                    }
+                    const auto completed = device.logical.waitForFences(*fence, true, ~std::uint64_t{});
+                    if (completed != vk::Result::eSuccess) throw std::runtime_error("Render fence failed");
+                    hud.collect(std::exchange(restart, false));
+
+                    try {
+                        const auto [result, index] = chain.acquireNextImage(~std::uint64_t{}, *acquired);
+                        if (result == vk::Result::eSuboptimalKHR) resized = true;
+                        command.reset();
+                        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+                        hud.prepare(*command, GetDpiForWindow(window), simulation.metrics, paused);
+                        const auto margin = static_cast<LONG>(hud.geometry.margin);
+                        drag              = {margin, margin, margin + static_cast<LONG>(hud.extent.width), margin + static_cast<LONG>(hud.extent.height)};
+
+                        if (!paused) {
+                            command.resetQueryPool(*hud.queries, 0, 2);
+                            command.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *hud.queries, 0);
+                        }
+                        renderer.render(*command, camera, Output::OpaqueBlack);
+                        const vk::MemoryBarrier2 ready{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader, .srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite, .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands, .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eShaderStorageWrite};
+                        command.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &ready});
+                        if (!paused) command.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, *hud.queries, 1);
+                        hud.draw(*command);
+
+                        renderer.prepare_transfer(*command);
+                        constexpr auto blit   = vk::PipelineStageFlagBits2::eBlit;
+                        constexpr auto write  = vk::AccessFlagBits2::eTransferWrite;
+                        constexpr auto target = vk::ImageLayout::eTransferDstOptimal;
+                        Image::barrier(*command, images[index], vk::ImageLayout::eUndefined, target, blit, {}, blit, write, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);
+                        constexpr vk::ImageSubresourceLayers layer{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1};
+                        const vk::Offset3D end{static_cast<int>(renderer.size.width), static_cast<int>(renderer.size.height), 1};
+                        vk::ImageBlit region{.srcSubresource = layer, .dstSubresource = layer};
+                        region.srcOffsets[1] = region.dstOffsets[1] = end;
+                        command.blitImage(*renderer.color->image, vk::ImageLayout::eTransferSrcOptimal, images[index], target, region, vk::Filter::eNearest);
+                        Image::barrier(*command, images[index], target, vk::ImageLayout::ePresentSrcKHR, blit, write, {}, {}, vk::QueueFamilyIgnored, vk::QueueFamilyIgnored);
+                        command.end();
+
+                        const vk::SemaphoreSubmitInfo waits[]{{.semaphore = *volume.timeline, .value = volume.ready, .stageMask = vk::PipelineStageFlagBits2::eAllCommands}, {.semaphore = *acquired, .stageMask = blit}};
+                        const vk::CommandBufferSubmitInfo submit{.commandBuffer = *command};
+                        const vk::SemaphoreSubmitInfo signal{.semaphore = *finished[index], .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+                        if (publish) simulation.check();
+                        device.logical.resetFences(*fence);
+                        device.queue.submit2(vk::SubmitInfo2{.waitSemaphoreInfoCount = std::size(waits), .pWaitSemaphoreInfos = waits, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal}, *fence);
+                        const bool updated = volume.submitted != volume.ready;
+                        volume.submitted   = volume.ready;
+                        if (updated) simulation.collect();
+                        const auto presented = device.queue.presentKHR({.waitSemaphoreCount = 1, .pWaitSemaphores = &*finished[index], .swapchainCount = 1, .pSwapchains = &*chain, .pImageIndices = &index});
+                        if (presented == vk::Result::eSuboptimalKHR) resized = true;
+                        if (!paused) hud.presented(simulation.metrics, volume.cuda.elapsed());
+                        redraw = false;
+                    } catch (const vk::OutOfDateKHRError&) {
+                        if (publish && volume.submitted != volume.ready) simulation.check();
+                        resized = true;
+                    }
+                }
+            } catch (...) {
+                device.queue.waitIdle();
+                throw;
+            }
+            device.queue.waitIdle();
         }
 
     private:
         static constexpr vk::Extent2D initial_size{1280, 720};
+        Simulation& simulation;
+        const Scene& scene;
         Camera camera;
         HWND window{};
         POINT mouse{};

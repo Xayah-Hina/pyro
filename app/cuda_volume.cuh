@@ -1,42 +1,25 @@
 #ifndef PYRO_APP_CUDA_VOLUME_CUH
 #define PYRO_APP_CUDA_VOLUME_CUH
-#include <array>
 #include <cstdint>
-#include <functional>
+#include <cuda_runtime_api.h>
 
 namespace pyro {
     struct CudaVolume {
-        enum struct Scene { Plume, Free, Prescribed, Unprojected };
-        enum struct Format { Density, ScalarComparison };
+        cudaExternalMemory_t memory{};
+        cudaExternalSemaphore_t semaphore{};
+        cudaMipmappedArray_t image{};
+        cudaSurfaceObject_t surface{};
+        cudaEvent_t begin{}, end{};
+        unsigned size{};
 
-        struct Target {
-            void* memory;
-            void* semaphore;
-            uint64_t bytes;
-        };
+        CudaVolume()                             = default;
+        CudaVolume(const CudaVolume&)            = delete;
+        CudaVolume& operator=(const CudaVolume&) = delete;
+        ~CudaVolume();
 
-        struct Metrics {
-            enum Stage { Simulation, Velocity, Forces, Pressure, Projection, Density, Temperature, Sources, Transfer, Count };
-            std::array<float, Count> ms{};
-            std::uint64_t step{};
-            double time{};
-        };
-
-        using Publish = std::function<void(unsigned, uint64_t)>;
-        using Loop    = std::function<void(const Publish&)>;
-
-        Scene scene;
-        unsigned size, default_steps;
-        Format format;
-        std::array<float, 3> origin, extent;
-        std::array<unsigned char, 16> uuid;
-        void (*run)(Target, const Loop&, Metrics*);
-
-        static CudaVolume describe(Scene id, unsigned size);
-
-    private:
-        template <typename Case, Format kind>
-        static void simulate(Target target, const Loop& loop, Metrics* metrics);
+        void bind(void* allocation, void* timeline, std::uint64_t bytes, unsigned resolution, bool profile);
+        void publish(cudaStream_t stream, const float* values, std::uint64_t released) const;
+        float elapsed() const;
     };
 }
 #endif

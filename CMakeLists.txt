@@ -33,10 +33,12 @@ target_sources(pyro_core PRIVATE
         core/timing.cuh
         grid/control_volume.cuh
         grid/grid.cuh
+        grid/presets.cuh
         grid/field.cuh
         grid/vector_field.cuh
         grid/boundary.cuh
         grid/boundary.cu
+        numerics/transport_types.cuh
         numerics/interpolation.cuh
         numerics/sampling.cuh
         numerics/difference.cuh
@@ -89,6 +91,7 @@ endif ()
 # Windows visualization
 # ============================================================================
 if (WIN32)
+    include(cmake/openusd.cmake)
     find_package(Vulkan 1.4 REQUIRED)
     find_program(SLANGC slangc REQUIRED HINTS "$ENV{VULKAN_SDK}/Bin")
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
@@ -105,18 +108,19 @@ if (WIN32)
     add_library(app_cuda STATIC
             app/cuda_volume.cuh
             app/cuda_volume.cu
-            scene/quantity.cuh
-            scene/plume.cuh
-            scene/vortex.cuh)
+            app/simulation.cuh
+            app/simulation.cu)
     target_link_libraries(app_cuda PRIVATE pyro_core)
+    set_source_files_properties(app/simulation.cu PROPERTIES COMPILE_OPTIONS --split-compile=12)
 
-    add_library(volume_renderer STATIC)
-    target_sources(volume_renderer PUBLIC FILE_SET CXX_MODULES FILES
+    add_library(app_common STATIC app/scene.cpp)
+    target_sources(app_common PUBLIC FILE_SET CXX_MODULES FILES
+            app/scene.ixx
             app/device.ixx
             app/volume.ixx
             app/renderer.ixx)
-    target_link_libraries(volume_renderer PUBLIC vulkan_module PRIVATE app_cuda)
-    set_target_properties(vulkan_module app_cuda volume_renderer PROPERTIES
+    target_link_libraries(app_common PUBLIC vulkan_module PRIVATE app_cuda OpenUSD::Core CUDA::cudart)
+    set_target_properties(vulkan_module app_cuda app_common PROPERTIES
             ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/app")
 
     function(add_compute_shader target source entry)
@@ -128,18 +132,17 @@ if (WIN32)
         target_sources(${target} PRIVATE "${output}")
     endfunction()
 
-    add_compute_shader(volume_renderer app/shaders/volume.slang light)
-    add_compute_shader(volume_renderer app/shaders/volume.slang volume)
-    add_compute_shader(volume_renderer app/shaders/volume.slang vortex)
+    add_compute_shader(app_common app/shaders/volume.slang light)
+    add_compute_shader(app_common app/shaders/volume.slang volume)
 
     add_executable(headless app/headless.cpp)
     target_sources(headless PRIVATE FILE_SET CXX_MODULES FILES app/headless.ixx)
-    target_link_libraries(headless PRIVATE volume_renderer windowscodecs ole32)
+    target_link_libraries(headless PRIVATE app_common windowscodecs ole32)
 
     add_executable(editor WIN32 app/editor.cpp)
     add_compute_shader(editor app/shaders/hud.slang hud)
     target_sources(editor PRIVATE FILE_SET CXX_MODULES FILES app/editor.ixx app/hud.ixx)
     target_compile_definitions(editor PRIVATE UNICODE _UNICODE)
-    target_link_libraries(editor PRIVATE volume_renderer user32 dwrite dwmapi gdi32)
+    target_link_libraries(editor PRIVATE app_common user32 dwrite dwmapi gdi32)
     target_link_options(editor PRIVATE /ENTRY:wmainCRTStartup)
 endif ()

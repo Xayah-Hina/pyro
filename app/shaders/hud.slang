@@ -6,6 +6,7 @@ struct Layout {
     uint title_width;
     uint title_height;
     uint stride;
+    uint rows;
     uint simulation;
     uint transfer;
 };
@@ -40,7 +41,7 @@ struct Layout {
             y -= layout.gap;
         }
         row = 1 + y / layout.height;
-        if (row >= 12) return;
+        if (row >= layout.rows) return;
         y = y % layout.height + layout.title_height;
     }
     const uint offset = row * layout.stride + column;
@@ -52,7 +53,5 @@ struct Layout {
     const bool total  = row == layout.simulation || row >= layout.transfer;
     const float shade = title ? 0.97 : row == 1 ? 0.62 : total ? 0.87 : column >= 16 ? 0.81 : 0.65;
     const float3 base = color[pixel].rgb;
-    float3 ink        = float3(shade);
-    if (layout.simulation == 4 && row == 3) ink = column < 16 ? float3(1.0, 0.38, 0.38) : float3(0.27, 0.91, 0.96);
-    color[pixel] = float4(lerp(base, ink, coverage), 1.0);
+    color[pixel] = float4(lerp(base, float3(shade), coverage), 1.0);
 }

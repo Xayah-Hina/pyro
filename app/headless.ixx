@@ -7,50 +7,47 @@ export module app.headless;
 
 import std;
 import vulkan;
+import app.scene;
 import app.device;
 import app.volume;
 import app.renderer;
 
 export namespace pyro::app {
     struct Headless {
-        static void run(std::span<wchar_t*> args) {
-            const auto grid      = Volume::select(args);
-            const unsigned steps = !args.empty() ? std::stoul(args[0]) : grid.default_steps;
-            const wchar_t* path  = args.size() > 1 ? args[1] : nullptr;
-            Device device(grid.uuid, false);
-            Volume volume(device, grid);
+        static void run(Simulation& simulation, const Scene& scene, const wchar_t* path) {
+            Device device(simulation.uuid, false);
+            Volume volume(device, scene.simulation.domain.resolution[0], false);
             constexpr vk::Extent2D extent{1280, 720};
-            Renderer renderer(device, volume, extent);
-            volume.run(
-                [&](const auto& publish) {
-                    volume.publish(publish, steps);
-                    constexpr std::uint32_t bytes = extent.width * extent.height * 4;
-                    vk::raii::DeviceMemory memory{nullptr};
-                    vk::raii::Buffer readback{nullptr};
-                    auto command = device.command();
-                    command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-                    renderer.render(*command, Output::StraightAlpha);
-                    if (path) {
-                        renderer.prepare_transfer(*command);
-                        readback                = device.logical.createBuffer({.size = bytes, .usage = vk::BufferUsageFlagBits::eTransferDst});
-                        const auto requirements = readback.getMemoryRequirements();
-                        const auto flags        = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
-                        memory                  = device.logical.allocateMemory({.allocationSize = requirements.size, .memoryTypeIndex = device.memory_type(requirements.memoryTypeBits, flags)});
-                        readback.bindMemory(*memory, 0);
-                        const vk::BufferImageCopy copy{.imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1}, .imageExtent = {extent.width, extent.height, 1}};
-                        command.copyImageToBuffer(*renderer.color->image, vk::ImageLayout::eTransferSrcOptimal, *readback, copy);
-                        const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead};
-                        command.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-                    }
-                    command.end();
-                    const vk::SemaphoreSubmitInfo wait{.semaphore = *volume.timeline, .value = volume.ready, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
-                    const vk::CommandBufferSubmitInfo submit{.commandBuffer = *command};
-                    auto fence = device.logical.createFence({});
-                    device.queue.submit2(vk::SubmitInfo2{.waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit}, *fence);
-                    if (device.logical.waitForFences(*fence, true, ~std::uint64_t{}) != vk::Result::eSuccess) throw std::runtime_error("Render fence failed");
-                    if (path) save(path, memory, extent, bytes);
-                },
-                nullptr);
+            Renderer renderer(device, volume, scene.simulation.domain, extent);
+            simulation.advance(scene.steps);
+            volume.publish(simulation.stream, simulation.fields[scene.field][simulation.current]);
+            constexpr std::uint32_t bytes = extent.width * extent.height * 4;
+            vk::raii::DeviceMemory memory{nullptr};
+            vk::raii::Buffer readback{nullptr};
+            auto command = device.command();
+            command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+            renderer.render(*command, scene.camera, Output::StraightAlpha);
+            if (path) {
+                renderer.prepare_transfer(*command);
+                readback                = device.logical.createBuffer({.size = bytes, .usage = vk::BufferUsageFlagBits::eTransferDst});
+                const auto requirements = readback.getMemoryRequirements();
+                const auto flags        = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+                memory                  = device.logical.allocateMemory({.allocationSize = requirements.size, .memoryTypeIndex = device.memory_type(requirements.memoryTypeBits, flags)});
+                readback.bindMemory(*memory, 0);
+                const vk::BufferImageCopy copy{.imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1}, .imageExtent = {extent.width, extent.height, 1}};
+                command.copyImageToBuffer(*renderer.color->image, vk::ImageLayout::eTransferSrcOptimal, *readback, copy);
+                const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eCopy, .srcAccessMask = vk::AccessFlagBits2::eTransferWrite, .dstStageMask = vk::PipelineStageFlagBits2::eHost, .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+                command.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+            }
+            command.end();
+            const vk::SemaphoreSubmitInfo wait{.semaphore = *volume.timeline, .value = volume.ready, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+            const vk::CommandBufferSubmitInfo submit{.commandBuffer = *command};
+            auto fence = device.logical.createFence({});
+            simulation.check();
+            device.queue.submit2(vk::SubmitInfo2{.waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit}, *fence);
+            volume.submitted = volume.ready;
+            if (device.logical.waitForFences(*fence, true, ~std::uint64_t{}) != vk::Result::eSuccess) throw std::runtime_error("Render fence failed");
+            if (path) save(path, memory, extent, bytes);
         }
 
     private:

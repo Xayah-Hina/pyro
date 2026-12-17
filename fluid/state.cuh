@@ -47,11 +47,28 @@ namespace pyro {
 
     template <typename Faces>
         requires (Faces::vector_layout == VectorLayout::MAC)
+    struct PrescribedState {
+        using Domain                     = typename Faces::Domain;
+        using Velocity                   = Faces;
+        using FaceVelocity               = Faces;
+        static constexpr auto periodic   = Faces::periodic;
+        static constexpr bool prescribed = true;
+
+        Faces carrier;
+        int current{};
+
+        PrescribedState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            : carrier(stream, pool) {}
+    };
+
+    template <typename Faces>
+        requires (Faces::vector_layout == VectorLayout::MAC)
     struct MacState {
-        using Domain                   = typename Faces::Domain;
-        using Velocity                 = Faces;
-        using FaceVelocity             = Faces;
-        static constexpr auto periodic = Faces::periodic;
+        using Domain                     = typename Faces::Domain;
+        using Velocity                   = Faces;
+        using FaceVelocity               = Faces;
+        static constexpr auto periodic   = Faces::periodic;
+        static constexpr bool prescribed = false;
 
         Faces face[2];
         int current{};
@@ -63,10 +80,11 @@ namespace pyro {
     template <typename Cells, typename Faces>
         requires (Cells::vector_layout == VectorLayout::Cell && Faces::vector_layout == VectorLayout::MAC) && std::same_as<typename Cells::Domain, typename Faces::Domain> && (Cells::periodic == Faces::periodic)
     struct CellState {
-        using Domain                   = typename Cells::Domain;
-        using Velocity                 = Cells;
-        using FaceVelocity             = Faces;
-        static constexpr auto periodic = Faces::periodic;
+        using Domain                     = typename Cells::Domain;
+        using Velocity                   = Cells;
+        using FaceVelocity               = Faces;
+        static constexpr auto periodic   = Faces::periodic;
+        static constexpr bool prescribed = false;
 
         Cells cell[2];
         Faces face[2];

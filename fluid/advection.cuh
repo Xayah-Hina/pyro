@@ -1,5 +1,6 @@
 #ifndef PYRO_FLUID_ADVECTION_CUH
 #define PYRO_FLUID_ADVECTION_CUH
+#include "../numerics/transport_types.cuh"
 #include "advection_boundary.cuh"
 #include <algorithm>
 #include <concepts>
@@ -12,9 +13,6 @@
 #include <type_traits>
 
 namespace pyro {
-    enum struct AdvectionMethod : unsigned char { SemiLagrangian, MacCormack, BFECC };
-    enum struct Limiter : unsigned char { None, Clamp, Revert };
-
     template <TrajectoryTexture Field>
     struct TextureSource {
         using FieldType = Field;

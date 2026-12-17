@@ -17,6 +17,12 @@ export namespace pyro::app {
         std::uint32_t family{};
 
         Device(const std::array<unsigned char, 16>& uuid, bool windowed) {
+            std::wstring path(32768, L'\0');
+            const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+            if (!length) throw std::system_error(GetLastError(), std::system_category());
+            path.resize(length);
+            shader_directory = std::filesystem::path(path).parent_path();
+
             const vk::ApplicationInfo info{.pApplicationName = "Pyro", .apiVersion = vk::ApiVersion14};
             const char* surfaces[]{"VK_KHR_surface", "VK_KHR_win32_surface"};
             instance = vk::raii::Instance(context, vk::InstanceCreateInfo{.pApplicationInfo = &info, .enabledExtensionCount = windowed ? 2u : 0u, .ppEnabledExtensionNames = surfaces});
@@ -55,14 +61,9 @@ export namespace pyro::app {
         }
 
         vk::raii::Pipeline pipeline(vk::PipelineLayout layout, const char* name) const {
-            std::wstring path(32768, L'\0');
-            const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-            if (!length) throw std::system_error(GetLastError(), std::system_category());
-            path.resize(length);
-            const auto directory = std::filesystem::path(path).parent_path();
             std::ifstream file;
             file.exceptions(std::ios::failbit | std::ios::badbit);
-            file.open(directory / name, std::ios::binary | std::ios::ate);
+            file.open(shader_directory / name, std::ios::binary | std::ios::ate);
             const auto bytes = static_cast<std::size_t>(file.tellg());
             std::vector<std::uint32_t> words(bytes / sizeof(std::uint32_t));
             file.seekg(0);
@@ -75,5 +76,35 @@ export namespace pyro::app {
             auto list = logical.allocateCommandBuffers({.commandPool = *pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1});
             return std::move(list.front());
         }
+
+    private:
+        std::filesystem::path shader_directory;
     };
+
+    struct Image {
+        static constexpr vk::ImageSubresourceRange range{.aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 1};
+        static constexpr auto handle_type = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueWin32;
+        vk::raii::DeviceMemory memory{nullptr};
+        vk::raii::Image image{nullptr};
+        vk::raii::ImageView view{nullptr};
+        vk::DeviceSize bytes{};
+
+        Image(Device& device, vk::Extent3D extent, vk::Format format, vk::ImageUsageFlags usage, bool external) {
+            const vk::ExternalMemoryImageCreateInfo sharing{.handleTypes = handle_type};
+            image                   = device.logical.createImage({.pNext = external ? &sharing : nullptr, .imageType = extent.depth > 1 ? vk::ImageType::e3D : vk::ImageType::e2D, .format = format, .extent = extent, .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal, .usage = usage});
+            const auto requirements = image.getMemoryRequirements();
+            bytes                   = requirements.size;
+            vk::MemoryDedicatedAllocateInfo dedicated{.image = *image};
+            const vk::ExportMemoryAllocateInfo allocation{.pNext = &dedicated, .handleTypes = handle_type};
+            memory = device.logical.allocateMemory({.pNext = external ? &allocation : nullptr, .allocationSize = bytes, .memoryTypeIndex = device.memory_type(requirements.memoryTypeBits, vk::MemoryPropertyFlagBits::eDeviceLocal)});
+            image.bindMemory(*memory, 0);
+            view = device.logical.createImageView({.image = *image, .viewType = extent.depth > 1 ? vk::ImageViewType::e3D : vk::ImageViewType::e2D, .format = format, .subresourceRange = range});
+        }
+
+        static void barrier(vk::CommandBuffer command, vk::Image image, vk::ImageLayout from, vk::ImageLayout to, vk::PipelineStageFlags2 before, vk::AccessFlags2 written, vk::PipelineStageFlags2 after, vk::AccessFlags2 needed, std::uint32_t source, std::uint32_t destination) {
+            const vk::ImageMemoryBarrier2 change{.srcStageMask = before, .srcAccessMask = written, .dstStageMask = after, .dstAccessMask = needed, .oldLayout = from, .newLayout = to, .srcQueueFamilyIndex = source, .dstQueueFamilyIndex = destination, .image = image, .subresourceRange = range};
+            command.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &change});
+        }
+    };
+
 }

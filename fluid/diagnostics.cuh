@@ -176,21 +176,21 @@ namespace pyro {
         }
 
         template <typename Step>
-            requires std::same_as<typename Step::Domain, Domain>
+            requires Step::projected && std::same_as<typename Step::Domain, Domain>
         void projection(const Step& step, typename Step::Read rhs, ProjectionStatistics<T>* output) {
             const auto faces = step.state.face[step.state.current].read_view();
-            if (step.expansion) projection(*step.op, faces, rhs, step.phi.read_view(), output, *step.expansion);
-            else projection(*step.op, faces, rhs, step.phi.read_view(), output, nullptr);
+            if (step.pressure.expansion) projection(*step.pressure.op, faces, rhs, step.pressure.phi.read_view(), output, *step.pressure.expansion);
+            else projection(*step.pressure.op, faces, rhs, step.pressure.phi.read_view(), output, nullptr);
         }
 
         template <typename Step>
-            requires std::same_as<typename Step::Domain, Domain> && (!Step::mac)
+            requires Step::projected && std::same_as<typename Step::Domain, Domain> && (!Step::mac)
         void cell_consistency(const Step& step, CellConsistency<T>* output) {
             const int n      = step.state.current;
             const auto cells = step.state.cell[n].read_view();
             const auto faces = step.state.face[n].read_view();
-            if (step.expansion) cell_consistency<Step::reconstruction_order>(step.projection, *step.op, cells, faces, step.projection_values, output, *step.expansion);
-            else cell_consistency<Step::reconstruction_order>(step.projection, *step.op, cells, faces, step.projection_values, output, nullptr);
+            if (step.pressure.expansion) cell_consistency<Step::PressureType::order>(step.pressure.projection, *step.pressure.op, cells, faces, step.pressure.values, output, *step.pressure.expansion);
+            else cell_consistency<Step::PressureType::order>(step.pressure.projection, *step.pressure.op, cells, faces, step.pressure.values, output, nullptr);
         }
 
         static constexpr T volume = T(Domain::spacing.x) * T(Domain::spacing.y) * T(Domain::spacing.z);

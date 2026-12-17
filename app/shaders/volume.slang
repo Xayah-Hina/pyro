@@ -9,7 +9,7 @@ struct Parameters {
 };
 
 [[vk::push_constant]] ConstantBuffer<Parameters> scene;
-[[vk::binding(0)]] Texture3D<float2> density;
+[[vk::binding(0)]] Texture3D<float> density;
 [[vk::binding(1)]] Texture3D<float> transmission;
 [[vk::binding(2)]] [[vk::image_format("r16f")]] RWTexture3D<float> lighting;
 [[vk::binding(3)]] SamplerState linear_clamp;
@@ -27,7 +27,7 @@ static const float extinction = 105.0;
     for (int y = int(size.y) - 1; y >= 0; --y) {
         const uint3 cell  = uint3(x, y, id.y);
         const float3 uv   = (float3(cell) + 0.5) / float3(size);
-        const float delta = extinction * ds * density.SampleLevel(linear_clamp, uv, 0).x;
+        const float delta = extinction * ds * density.SampleLevel(linear_clamp, uv, 0);
         lighting[cell]    = exp(-tau - 0.5 * delta);
         tau += delta;
         if (++x == size.x) {
@@ -37,7 +37,7 @@ static const float extinction = 105.0;
     }
 }
 
-void integrate(uint3 id, bool compare) {
+[shader("compute")][numthreads(8, 8, 1)] void volume(uint3 id : SV_DispatchThreadID) {
     uint2 size;
     color.GetDimensions(size.x, size.y);
     if (any(id.xy >= size)) return;
@@ -63,16 +63,11 @@ void integrate(uint3 id, bool compare) {
         const float3 increment  = ds * ray * inv_extent;
         for (int i = 0; i < steps; ++i) {
             const float3 uv = offset + float(i) * increment;
-            const float2 q  = density.SampleLevel(linear_clamp, uv, 0);
-            const float rho = compare ? max(q.x, q.y) : q.x;
+            const float rho = density.SampleLevel(linear_clamp, uv, 0);
             if (rho > 0.0) {
-                const float alpha = 1.0 - exp(-(compare ? 60.0 : extinction) * ds * rho);
-                float3 source;
-                if (compare) source = q.xyy / rho;
-                else {
-                    const float shadow = transmission.SampleLevel(linear_clamp, uv, 0);
-                    source             = lerp(float3(0.09, 0.115, 0.155), float3(1.0), shadow);
-                }
+                const float alpha = 1.0 - exp(-extinction * ds * rho);
+                const float shadow = transmission.SampleLevel(linear_clamp, uv, 0);
+                const float3 source = lerp(float3(0.09, 0.115, 0.155), float3(1.0), shadow);
                 const float weight = (1.0 - opacity) * alpha;
                 radiance += weight * source;
                 opacity += weight;
@@ -95,7 +90,3 @@ void integrate(uint3 id, bool compare) {
     const float3 srgb = select(linear <= 0.0031308, 12.92 * linear, 1.055 * pow(linear, 1.0 / 2.4) - 0.055);
     color[id.xy]      = float4(srgb, output_alpha);
 }
-
-[shader("compute")][numthreads(8, 8, 1)] void volume(uint3 id : SV_DispatchThreadID) { integrate(id, false); }
-
-[shader("compute")][numthreads(8, 8, 1)] void vortex(uint3 id : SV_DispatchThreadID) { integrate(id, true); }
