@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_NUMERICS_LINEAR_MEAN_CUH
 #include "solver/core/reduction.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/types.cuh"
 #include <concepts>
 #include <cstddef>
 #include <cuda/buffer>

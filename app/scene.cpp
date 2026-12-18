@@ -245,8 +245,8 @@ namespace pyro::app {
         };
         format(velocity, v);
         if (v.layout == VectorLayout::Cell) {
-            v.packed     = read_value<bool>(velocity, "pyro:packed");
-            v.prediction = choice<Prediction>(velocity, "pyro:face_prediction", {{"reconstruct", Prediction::Reconstruct}, {"incremental", Prediction::Incremental}, {"independent", Prediction::Independent}});
+            v.packed          = read_value<bool>(velocity, "pyro:packed");
+            v.face_prediction = choice<FacePrediction>(velocity, "pyro:face_prediction", {{"reconstruct", FacePrediction::Reconstruct}, {"incremental", FacePrediction::Incremental}, {"independent", FacePrediction::Independent}});
         }
         if (choice<bool>(velocity, "pyro:transport", {{"characteristic", false}, {"flux", true}}, [&](bool flux) { return flux || clock.integration == Integration::Euler || clock.integration == Integration::Midpoint; })) v.transport = momentum(velocity, true);
         else v.transport = characteristic(velocity, CarrierTime::Old, v.storage);

@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_FLUID_FLOW_BOUNDARY_CUH
 #define PYRO_SOLVER_FLUID_FLOW_BOUNDARY_CUH
 #include "solver/grid/boundary.cuh"
+#include "solver/grid/types.cuh"
 #include "types.cuh"
 #include <cuda/launch>
 #include <cuda/stream>

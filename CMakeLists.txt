@@ -25,7 +25,6 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(CUDAToolkit 13.2 REQUIRED)
 
 add_library(pyro_solver STATIC
-        solver/core/types.cuh
         solver/core/block.cuh
         solver/core/memory.cuh
         solver/core/memory.cu
@@ -73,6 +72,7 @@ add_library(pyro_solver STATIC
         solver/fluid/buoyancy.cuh
         solver/fluid/confinement.cuh
 
+        solver/step/types.cuh
         solver/step/state.cuh
         solver/step/execution.cuh
         solver/step/time_step.cuh

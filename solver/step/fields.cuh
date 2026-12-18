@@ -5,7 +5,11 @@
 #include "solver/fluid/diffusion.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/source.cuh"
+#include "solver/fluid/types.cuh"
+#include "solver/grid/types.cuh"
+#include "solver/numerics/types.cuh"
 #include "state.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <array>
 #include <functional>

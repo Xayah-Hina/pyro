@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_FLUID_CONFINEMENT_CUH
 #include "force.cuh"
 #include "solver/core/block.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/difference.cuh"
 #include <cmath>
 #include <cstddef>

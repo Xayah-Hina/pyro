@@ -7,10 +7,14 @@
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/source.cuh"
 #include "solver/fluid/source_region.cuh"
+#include "solver/fluid/types.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/linear/solve_control.cuh"
+#include "solver/numerics/types.cuh"
 #include "solver/step.cuh"
+#include "solver/step/types.cuh"
 #include "specializations.cuh"
 #include <algorithm>
 #include <array>
@@ -190,7 +194,7 @@ namespace pyro::setup {
         velocity.exterior.current = sample(0.);
         velocity.exterior.next    = velocity.exterior.current;
         if (std::any_of(domain.boundaries.begin(), domain.boundaries.end(), [](const auto& face) { return !face.velocity.keys.empty(); })) velocity.sample_exterior = sample;
-        const bool independent = v.prediction == Prediction::Independent;
+        const bool independent = v.face_prediction == FacePrediction::Independent;
         if (const auto* characteristic = std::get_if<CharacteristicConfig>(&v.transport)) {
             select(
                 compiled::Velocity<Advance>::characteristic, *characteristic,

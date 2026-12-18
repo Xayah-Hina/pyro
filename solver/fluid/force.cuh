@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_FLUID_FORCE_CUH
 #define PYRO_SOLVER_FLUID_FORCE_CUH
 #include "solver/core/block.cuh"
+#include "solver/grid/types.cuh"
 #include "source_region.cuh"
 #include "types.cuh"
 #include <concepts>

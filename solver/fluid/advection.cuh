@@ -3,7 +3,9 @@
 #include "advection_boundary.cuh"
 #include "solver/core/block.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/transfer.cuh"
+#include "solver/numerics/types.cuh"
 #include "types.cuh"
 #include <algorithm>
 #include <concepts>

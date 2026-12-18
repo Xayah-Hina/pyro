@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_FLUID_PROJECTION_CUH
 #include "projection_boundary.cuh"
 #include "solver/core/block.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/differential_operators.cuh"
 #include "solver/numerics/linear/krylov.cuh"
 #include "solver/numerics/linear/multigrid.cuh"
@@ -19,6 +20,16 @@
 #include <type_traits>
 
 namespace pyro {
+    enum struct ProjectionFaces : unsigned char { Reconstruct, Provided };
+    enum struct FaceReconstruction { Reconstruct, Increment, Save, Restore };
+
+    template <typename Cells, typename Faces>
+    struct FaceHistory {
+        Cells base, input;
+        Faces base_faces, input_faces;
+        float blend;
+    };
+
     namespace detail {
         template <typename View, typename Domain, VectorLayout layout>
         concept ProjectionView = OnGrid<View, Domain> && (View::FieldType::vector_layout == layout) && (View::FieldType::layout != Storage::Array) && std::same_as<typename View::FieldType::Format, std::conditional_t<View::FieldType::is_packed, FP32x4, FP32>>;
@@ -32,16 +43,7 @@ namespace pyro {
         template <typename View, typename Domain>
         concept ProjectionTarget = std::is_null_pointer_v<View> || std::same_as<View, float> || PoissonCell<View, Domain, false>;
 
-        template <typename Cells, typename Faces>
-        struct FaceHistory {
-            Cells base, input;
-            Faces base_faces, input_faces;
-            float blend;
-        };
-
-        enum struct Defect { Reconstruct, Increment, Save, Restore };
-
-        template <Defect mode, typename Cells, typename Faces, typename History>
+        template <FaceReconstruction mode, typename Cells, typename Faces, typename History>
         __global__ void reconstruct_faces(Block3D::Config config, Cells cells, Faces faces, unsigned fixed, BoundaryValues<float> values, History history) {
             const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
             if (!Block3D::contains(index, Cells::FieldType::Domain::resolution)) return;
@@ -51,15 +53,15 @@ namespace pyro {
                 const auto store = [&](int3 p) {
                     const auto predict = [&](auto src) { return ProjectionBoundary::predict<axis>(src, p, fixed, values); };
                     float value        = predict(cells);
-                    if constexpr (mode != Defect::Reconstruct) {
+                    if constexpr (mode != FaceReconstruction::Reconstruct) {
                         const int i = Geometry::component(p);
                         if ((i == 0 || i == Geometry::length) && (fixed & FlowFace::bit(axis, i ? Side::High : Side::Low))) {
                             face.store(p, value);
                             return;
                         }
-                        if constexpr (mode == Defect::Save) value = face.load(p) - value;
-                        if constexpr (mode == Defect::Restore) value += face.load(p);
-                        if constexpr (mode == Defect::Increment) {
+                        if constexpr (mode == FaceReconstruction::Save) value = face.load(p) - value;
+                        if constexpr (mode == FaceReconstruction::Restore) value += face.load(p);
+                        if constexpr (mode == FaceReconstruction::Increment) {
                             const float a = Geometry::component(history.base_faces).load(p) - predict(history.base);
                             if (history.blend == 0.f) value += a;
                             else {
@@ -211,7 +213,7 @@ namespace pyro {
         constexpr explicit Projection(const FlowConditions& conditions)
             : boundary(conditions) {}
 
-        template <detail::Defect mode, detail::ProjectionView<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename History>
+        template <FaceReconstruction mode, detail::ProjectionView<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename History>
         void reconstruct_faces(Cells cells, Faces faces, const BoundaryValues<float>& values, cuda::stream_ref stream, History history) const {
             cuda::launch(stream, config, detail::reconstruct_faces<mode, Cells, Faces, History>, cells, faces, boundary.fixed, boundary.velocity_values(values), history);
         }
@@ -231,10 +233,10 @@ namespace pyro {
             cuda::launch(stream, config, detail::correct_velocity<Op, Cells, Faces, Read, Status>, op, cells, faces, phi, boundary.pressure_values(values), status);
         }
 
-        template <InitialGuess guess, FacePrediction prediction, typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Field, typename Iteration, typename Output, detail::ProjectionTarget<Domain> Target>
+        template <InitialGuess guess, ProjectionFaces input_faces, typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Field, typename Iteration, typename Output, detail::ProjectionTarget<Domain> Target>
         auto project(Cells cells, Faces faces, Rhs& rhs, Field& phi, const Iteration& solver, typename Iteration::Work work, Output output, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
-            if constexpr (prediction == FacePrediction::Provided) boundary.prepare_faces(faces, values, stream);
-            else reconstruct_faces<detail::Defect::Reconstruct>(cells, faces, values, stream, nullptr);
+            if constexpr (input_faces == ProjectionFaces::Provided) boundary.prepare_faces(faces, values, stream);
+            else reconstruct_faces<FaceReconstruction::Reconstruct>(cells, faces, values, stream, nullptr);
             const auto status = [&] {
                 if constexpr (Iteration::fixed) return &output->status;
                 else return nullptr;

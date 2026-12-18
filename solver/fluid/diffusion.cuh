@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_FLUID_DIFFUSION_CUH
 #include "flow_boundary.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/linear/helmholtz.cuh"
 #include "solver/numerics/linear/krylov.cuh"

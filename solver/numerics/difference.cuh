@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_NUMERICS_DIFFERENCE_CUH
 #define PYRO_SOLVER_NUMERICS_DIFFERENCE_CUH
 #include "solver/grid/grid.cuh"
+#include "solver/grid/types.cuh"
 #include <cuda/std/array>
 #include <cuda/std/bit>
 

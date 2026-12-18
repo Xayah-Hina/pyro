@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_FLUID_TRAJECTORY_CUH
 #define PYRO_SOLVER_FLUID_TRAJECTORY_CUH
 #include "solver/core/block.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/sampling.cuh"
 #include "solver/numerics/types.cuh"
 #include "types.cuh"

@@ -3,6 +3,7 @@
 #include "grid.cuh"
 #include "solver/core/block.cuh"
 #include "solver/core/memory.cuh"
+#include "types.cuh"
 #include <concepts>
 #include <cuda/algorithm>
 #include <cuda/launch>

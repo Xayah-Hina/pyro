@@ -1,6 +1,5 @@
 #ifndef PYRO_SOLVER_CORE_MEMORY_CUH
 #define PYRO_SOLVER_CORE_MEMORY_CUH
-#include "types.cuh"
 #include <cstddef>
 #include <cuda/buffer>
 #include <cuda/cmath>

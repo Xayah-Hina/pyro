@@ -3,6 +3,7 @@
 #include "solver/core/reduction.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/types.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>

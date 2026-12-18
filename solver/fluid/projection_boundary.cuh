@@ -1,11 +1,11 @@
 #ifndef PYRO_SOLVER_FLUID_PROJECTION_BOUNDARY_CUH
 #define PYRO_SOLVER_FLUID_PROJECTION_BOUNDARY_CUH
 #include "flow_boundary.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/transfer.cuh"
+#include "types.cuh"
 
 namespace pyro {
-    enum struct FacePrediction : unsigned char { Reconstruct, Provided };
-
     struct ProjectionBoundary : FlowBoundary {
         BoundaryConditions pressure;
 

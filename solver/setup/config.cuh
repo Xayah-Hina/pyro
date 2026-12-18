@@ -1,9 +1,9 @@
 #ifndef PYRO_SOLVER_SETUP_CONFIG_CUH
 #define PYRO_SOLVER_SETUP_CONFIG_CUH
-#include "solver/core/types.cuh"
 #include "solver/fluid/types.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
+#include "solver/step/types.cuh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -40,6 +40,7 @@ namespace pyro {
         }
     };
 
+    enum struct Precision { Single, Half, Double };
     enum struct Shape { Sphere, Box, CylinderX, CylinderY, CylinderZ };
     enum struct Phase { Stage, Final, After };
 
@@ -173,7 +174,7 @@ namespace pyro {
         Precision precision;
         Storage storage;
         bool packed;
-        Prediction prediction;
+        FacePrediction face_prediction;
         InitialConfig initial;
         std::variant<CharacteristicConfig, MomentumConfig> transport;
         std::optional<DiffusionConfig> viscosity;

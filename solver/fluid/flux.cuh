@@ -3,8 +3,10 @@
 #include "flow_boundary.cuh"
 #include "integration.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/reconstruction.cuh"
+#include "solver/numerics/types.cuh"
 #include "types.cuh"
 #include <algorithm>
 #include <concepts>

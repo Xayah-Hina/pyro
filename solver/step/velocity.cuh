@@ -5,7 +5,10 @@
 #include "solver/fluid/diffusion.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/integration.cuh"
+#include "solver/fluid/types.cuh"
+#include "solver/numerics/types.cuh"
 #include "state.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <functional>
 #include <optional>
@@ -46,7 +49,7 @@ namespace pyro {
             }
             (this->*transport)(stage);
             if constexpr (!mac)
-                if (state.prediction == Prediction::Independent) (this->*transport_faces)(stage);
+                if (state.face_prediction == FacePrediction::Independent) (this->*transport_faces)(stage);
         }
 
         template <typename Op, typename Trace, Filter filter, bool reuse>
@@ -70,7 +73,7 @@ namespace pyro {
             workspace_bytes = std::max(workspace_bytes, Op::template byte_count<Velocity>());
             transport       = &VelocityStage::momentum_step<Op, false>;
             if constexpr (!mac)
-                if (state.prediction == Prediction::Independent) {
+                if (state.face_prediction == FacePrediction::Independent) {
                     workspace_bytes = std::max(workspace_bytes, Op::template byte_count<Faces>());
                     transport_faces = &VelocityStage::momentum_step<Op, true>;
                 }
@@ -90,7 +93,7 @@ namespace pyro {
             } else report_bytes = 3 * sizeof(typename Op::Report);
             workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Velocity>());
             if constexpr (!mac)
-                if (state.prediction == Prediction::Independent) workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Faces>());
+                if (state.face_prediction == FacePrediction::Independent) workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Faces>());
             if (split == Splitting::Strang) {
                 state.split_faces.emplace(execution.stream, execution.pool);
                 if constexpr (!mac) state.split_cells.emplace(execution.stream, execution.pool);
@@ -153,7 +156,7 @@ namespace pyro {
             };
             const float primary = limit.template operator()<Velocity>();
             if constexpr (!mac)
-                if (state.prediction == Prediction::Independent) return std::max(primary, limit.template operator()<Faces>());
+                if (state.face_prediction == FacePrediction::Independent) return std::max(primary, limit.template operator()<Faces>());
             return primary;
         }
 
@@ -162,7 +165,7 @@ namespace pyro {
             const Viscosity<Op> op(viscosity, conditions, start_values, end_values);
             op.accumulate(state.velocity(stage.input_slot).read_view(), state.velocity(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
             if constexpr (!mac)
-                if (state.prediction == Prediction::Independent) op.accumulate(state.faces(stage.input_slot).read_view(), state.faces(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
+                if (state.face_prediction == FacePrediction::Independent) op.accumulate(state.faces(stage.input_slot).read_view(), state.faces(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
         }
 
         template <typename Op>
@@ -172,7 +175,7 @@ namespace pyro {
             op.apply(state.velocity(input).read_view(), state.velocity(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
             if constexpr (Op::implicit) execution.template record_diffusion<typename Op::Report>(StepOperation::Viscosity, index, 0);
             if constexpr (!mac)
-                if (state.prediction == Prediction::Independent) {
+                if (state.face_prediction == FacePrediction::Independent) {
                     op.apply(state.faces(input).read_view(), state.faces(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
                     if constexpr (Op::implicit) execution.template record_diffusion<typename Op::Report>(StepOperation::FaceViscosity, index, 0);
                 }

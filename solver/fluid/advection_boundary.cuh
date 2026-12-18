@@ -1,6 +1,8 @@
 #ifndef PYRO_SOLVER_FLUID_ADVECTION_BOUNDARY_CUH
 #define PYRO_SOLVER_FLUID_ADVECTION_BOUNDARY_CUH
 #include "flow_boundary.cuh"
+#include "solver/grid/types.cuh"
+#include "solver/numerics/types.cuh"
 #include "trajectory.cuh"
 #include <array>
 #include <bit>

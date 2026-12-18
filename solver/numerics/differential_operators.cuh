@@ -3,6 +3,7 @@
 #include "difference.cuh"
 #include "solver/core/block.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
 #include <concepts>
 #include <cuda/launch>

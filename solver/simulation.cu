@@ -1,4 +1,6 @@
+#include "grid/types.cuh"
 #include "setup/bind.cuh"
+#include "setup/config.cuh"
 #include "setup/specializations.cuh"
 #include "simulation.cuh"
 #include "step.cuh"
@@ -42,7 +44,7 @@ namespace pyro {
 
             SimulationState(const SimulationConfig& cfg, const cudaUUID_t& uuid, const FlowConditions& flow)
                 : config(cfg),
-                  step(state, flow, cfg.velocity.prediction, stream, pool),
+                  step(state, flow, cfg.velocity.face_prediction, stream, pool),
                   simulation(stream, uuid, cfg, state.current) {
                 setup::initialize(state.velocity(state.current), cfg.velocity.initial, cfg.geometry, stream);
                 setup::bind_velocity(step, cfg.velocity, cfg.domain);

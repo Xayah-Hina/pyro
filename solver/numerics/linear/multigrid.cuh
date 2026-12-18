@@ -5,6 +5,7 @@
 #include "poisson.cuh"
 #include "relaxation.cuh"
 #include "solve_control.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
 #include <array>
 #include <concepts>

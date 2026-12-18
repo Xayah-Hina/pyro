@@ -4,6 +4,7 @@
 #include "poisson.cuh"
 #include "solve_control.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
 #include <algorithm>
 #include <concepts>

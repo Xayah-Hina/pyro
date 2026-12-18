@@ -1,4 +1,5 @@
 #include "boundary.cuh"
+#include "types.cuh"
 #include <cuda/std/bit>
 
 namespace pyro {

@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_NUMERICS_LINEAR_INTERGRID_CUH
 #include "poisson.cuh"
 #include "solver/core/block.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
 #include <cuda/launch>
 #include <cuda/std/array>

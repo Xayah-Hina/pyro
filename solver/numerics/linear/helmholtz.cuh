@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_NUMERICS_LINEAR_HELMHOLTZ_CUH
 #include "solver/grid/boundary.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/types.cuh"
 #include <algorithm>
 #include <cstddef>
 #include <type_traits>

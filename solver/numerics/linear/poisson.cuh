@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_NUMERICS_LINEAR_POISSON_CUH
 #include "solver/core/block.cuh"
 #include "solver/grid/boundary.cuh"
+#include "solver/grid/types.cuh"
 #include <concepts>
 #include <cuda/launch>
 #include <cuda/std/array>

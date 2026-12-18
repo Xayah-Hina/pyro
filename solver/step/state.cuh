@@ -3,7 +3,9 @@
 #include "solver/fluid/advection_boundary.cuh"
 #include "solver/fluid/integration.cuh"
 #include "solver/fluid/source.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
+#include "types.cuh"
 #include <array>
 #include <concepts>
 #include <cuda/memory_pool>
@@ -101,7 +103,7 @@ namespace pyro {
         using FaceVelocity        = Faces;
         static constexpr bool mac = false;
 
-        Prediction prediction{};
+        FacePrediction face_prediction{};
         Cells cell[2];
         Faces face[2];
         std::optional<Cells> intermediate_cells, split_cells;

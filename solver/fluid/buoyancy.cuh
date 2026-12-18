@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_FLUID_BUOYANCY_CUH
 #define PYRO_SOLVER_FLUID_BUOYANCY_CUH
 #include "force.cuh"
+#include "solver/grid/types.cuh"
 #include "types.cuh"
 #include <cstddef>
 

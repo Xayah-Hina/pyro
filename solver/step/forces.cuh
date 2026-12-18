@@ -4,7 +4,9 @@
 #include "solver/fluid/buoyancy.cuh"
 #include "solver/fluid/confinement.cuh"
 #include "solver/fluid/force.cuh"
+#include "solver/fluid/types.cuh"
 #include "state.cuh"
+#include "types.cuh"
 #include <algorithm>
 #include <concepts>
 #include <functional>
@@ -57,7 +59,7 @@ namespace pyro {
                         const auto apply = [&](auto& src, auto& dst) { Force::apply(dst.write_view(), dt, execution.stream, term.derivative(src.read_view())); };
                         apply(state.velocity(stage.input_slot), state.velocity(stage.output_slot));
                         if constexpr (!State::mac)
-                            if (state.prediction == Prediction::Independent) apply(state.faces(stage.input_slot), state.faces(stage.output_slot));
+                            if (state.face_prediction == FacePrediction::Independent) apply(state.faces(stage.input_slot), state.faces(stage.output_slot));
                     });
                     return;
                 }
@@ -83,7 +85,7 @@ namespace pyro {
             const auto apply = [&](const auto&... active) {
                 Force::apply(state.velocity(stage.output_slot).write_view(), dt, execution.stream, active...);
                 if constexpr (!State::mac)
-                    if (state.prediction == Prediction::Independent) Force::apply(state.faces(stage.output_slot).write_view(), dt, execution.stream, active...);
+                    if (state.face_prediction == FacePrediction::Independent) Force::apply(state.faces(stage.output_slot).write_view(), dt, execution.stream, active...);
             };
             apply(prepare(terms)...);
         }

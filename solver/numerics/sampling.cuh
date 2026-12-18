@@ -3,6 +3,8 @@
 #include "interpolation.cuh"
 #include "solver/grid/boundary.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/types.cuh"
+#include "types.cuh"
 #include <cfloat>
 #include <cuda/std/array>
 #include <cuda/std/bit>

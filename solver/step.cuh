@@ -1,10 +1,12 @@
 #ifndef PYRO_SOLVER_STEP_CUH
 #define PYRO_SOLVER_STEP_CUH
+#include "fluid/types.cuh"
 #include "step/execution.cuh"
 #include "step/fields.cuh"
 #include "step/forces.cuh"
 #include "step/pressure.cuh"
 #include "step/state.cuh"
+#include "step/types.cuh"
 #include "step/velocity.cuh"
 #include <algorithm>
 #include <concepts>
@@ -32,14 +34,14 @@ namespace pyro {
         FieldStage<State, method> fields;
         Pressure pressure;
 
-        Step(State& state, const FlowConditions& conditions, Prediction prediction, cuda::stream_ref stream, cuda::device_memory_pool& pool)
+        Step(State& state, const FlowConditions& conditions, FacePrediction face_prediction, cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : state(state),
               execution(stream, pool),
               velocity(state, conditions, execution),
               forces(state, execution),
               fields(state, conditions, execution),
               pressure(conditions, execution) {
-            if constexpr (!mac) state.prediction = prediction;
+            if constexpr (!mac) state.face_prediction = face_prediction;
         }
 
         Step(const Step&)            = delete;
