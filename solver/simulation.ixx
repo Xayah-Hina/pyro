@@ -1,7 +1,7 @@
 module;
-#include "solver/simulation.cuh"
+#include "simulation.cuh"
 
-export module app.solver;
+export module simulation;
 
 export namespace pyro {
     using ::pyro::DomainGeometry;

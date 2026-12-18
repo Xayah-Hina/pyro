@@ -12,20 +12,12 @@
 #include <concepts>
 
 namespace pyro {
-    enum struct Submission { Async, Checked };
-
     template <typename State, Integration method, typename Pressure>
         requires std::same_as<typename State::Domain, typename Pressure::Domain>
     struct Step {
-        using StateType                  = State;
-        using Domain                     = typename State::Domain;
-        using Faces                      = typename State::FaceVelocity;
-        using Velocity                   = typename State::Velocity;
-        using PressureType               = Pressure;
-        static constexpr auto integrator = method;
-        static constexpr bool mac        = State::mac;
-        static constexpr bool multi      = method != Integration::Euler;
-        static constexpr bool fixed      = Pressure::fixed;
+        using Domain                = typename State::Domain;
+        using Velocity              = typename State::Velocity;
+        static constexpr bool fixed = Pressure::fixed;
 
         State& state;
         StepExecution execution;
@@ -34,15 +26,13 @@ namespace pyro {
         FieldStage<State, method> fields;
         Pressure pressure;
 
-        Step(State& state, const FlowConditions& conditions, FacePrediction face_prediction, cuda::stream_ref stream, cuda::device_memory_pool& pool)
+        Step(State& state, const FlowConditions& conditions, cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : state(state),
               execution(stream, pool),
               velocity(state, conditions, execution),
               forces(state, execution),
               fields(state, conditions, execution),
-              pressure(conditions, execution) {
-            if constexpr (!mac) state.face_prediction = face_prediction;
-        }
+              pressure(conditions, execution) {}
 
         Step(const Step&)            = delete;
         Step& operator=(const Step&) = delete;

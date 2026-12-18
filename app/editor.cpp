@@ -1,11 +1,11 @@
 #include <Windows.h>
+#include <cuda/devices>
 #include <cuda/stream>
 #include <dwmapi.h>
 
 import std;
 import vulkan;
-import app.scene;
-import app.solver;
+import scene;
 import app.device;
 import app.volume;
 import app.renderer;
@@ -13,10 +13,9 @@ import app.hud;
 
 namespace pyro::app {
     struct Editor {
-        Editor(Simulation& simulation, const ViewConfig& settings)
+        Editor(Simulation& simulation, const std::string& title)
             : simulation(simulation),
-              settings(settings),
-              camera(settings.camera) {
+              title(title) {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             const WNDCLASSW type{.lpfnWndProc = events, .hInstance = GetModuleHandleW(nullptr), .hCursor = LoadCursorW(nullptr, IDC_ARROW), .hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)), .lpszClassName = L"PyroEditor"};
             if (!RegisterClassW(&type)) throw std::system_error(GetLastError(), std::system_category());
@@ -39,15 +38,15 @@ namespace pyro::app {
         ~Editor() { DestroyWindow(window); }
 
         void run() {
-            Device device(simulation.uuid, true);
+            const auto gpu = simulation.stream.device();
+            Device device(gpu, true);
             auto surface = device.instance.createWin32SurfaceKHR({.hinstance = GetModuleHandleW(nullptr), .hwnd = window});
             if (!device.physical.getSurfaceSupportKHR(device.family, *surface)) throw std::runtime_error("Queue cannot present");
 
-            const auto gpu = simulation.stream.device();
             const cuda::timed_event step_begin{gpu}, step_end{gpu};
-            Volume volume(device, simulation, settings.field, settings.channel, true);
+            Volume volume(device, simulation, 0, true);
             Renderer renderer(device, volume, simulation.domain, initial_size);
-            Hud hud(device, simulation, settings.title);
+            Hud hud(device, simulation, title);
             hud.bind(*renderer.color->view);
 
             vk::raii::SwapchainKHR chain{nullptr};
@@ -157,7 +156,7 @@ namespace pyro::app {
     private:
         static constexpr vk::Extent2D initial_size{1280, 720};
         Simulation& simulation;
-        const ViewConfig& settings;
+        const std::string& title;
         Camera camera;
         HWND window{};
         POINT mouse{};
@@ -246,9 +245,12 @@ namespace pyro::app {
 }
 
 int wmain(int argc, wchar_t** argv) try {
-    if (argc != 2) throw std::runtime_error("Usage: editor scene.usda");
-    const auto scene = pyro::app::Scene::read(argv[1]);
-    pyro::Simulation::run(scene.simulation, [&](auto& simulation) { pyro::app::Editor{simulation, scene.view}.run(); });
+    if (argc != 2) throw std::runtime_error("Usage: editor <scene>");
+    const std::wstring_view name{argv[1]};
+    const auto run = pyro::select_scene(name);
+    std::string title;
+    for (const auto c : name) title += static_cast<char>(c);
+    run(cuda::device_ref{0}, [&](auto& simulation) { pyro::app::Editor{simulation, title}.run(); });
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

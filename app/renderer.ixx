@@ -2,13 +2,21 @@ export module app.renderer;
 
 import std;
 import vulkan;
+import simulation;
 import app.device;
-import app.scene;
-import app.solver;
 import app.volume;
 
 export namespace pyro::app {
     enum struct Output : std::uint32_t { OpaqueBlack, StraightAlpha };
+
+    struct Camera {
+        std::array<float, 3> target{0.f, .5f, 0.f};
+        float azimuth      = .45f;
+        float elevation    = .12f;
+        float roll         = 0.f;
+        float distance     = 1.92f;
+        float vertical_fov = 35.f;
+    };
 
     struct Renderer {
         vk::Extent2D size{};

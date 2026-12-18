@@ -7,8 +7,8 @@ export module app.hud;
 
 import std;
 import vulkan;
+import simulation;
 import app.device;
-import app.solver;
 
 export namespace pyro::app {
     struct Hud {

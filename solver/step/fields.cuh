@@ -12,6 +12,7 @@
 #include "types.cuh"
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <functional>
 #include <type_traits>
 #include <utility>
@@ -84,11 +85,12 @@ namespace pyro {
             for (const auto& action : updates) action(next, time, execution.stream);
         }
 
-        template <typename Op, typename Trace, Filter filter, CarrierTime carrier, bool reuse, typename Slots, typename Values, typename... Textures>
+        template <typename Op, typename Trace, Filter filter, CarrierTime carrier, typename Slots, typename Values, typename... Textures>
         void use_advection(Slots& fields, Values& exterior, const Textures&... textures) {
-            const auto views = bind_views(fields, textures...);
-            using F          = typename decltype(views(0, true).first)::FieldType;
-            workspace_bytes  = std::max(workspace_bytes, Op::template Workspace<F, F, reuse>::byte_count);
+            const auto views     = bind_views(fields, textures...);
+            using F              = typename decltype(views(0, true).first)::FieldType;
+            constexpr bool reuse = requires { typename Op::template Workspace<F, F, true>; };
+            workspace_bytes      = std::max(workspace_bytes, Op::template Workspace<F, F, reuse>::byte_count);
             transports.emplace_back([this, views, &exterior](StepTime time, std::byte* scratch) {
                 const int n       = state.current;
                 const auto source = views(n, true);
@@ -118,11 +120,12 @@ namespace pyro {
             return {groups.size() - 1};
         }
 
-        template <typename Op, bool reuse, Location site, typename Slots, typename Values, typename... Textures>
+        template <typename Op, Location site, typename Slots, typename Values, typename... Textures>
         void use_map(MapGroup<site> key, Slots& fields, Values& exterior, const Textures&... textures) {
-            auto& group      = groups[key.index];
-            const auto views = bind_views<site>(fields, textures...);
-            using F          = typename decltype(views(0, true).first)::FieldType;
+            auto& group          = groups[key.index];
+            const auto views     = bind_views<site>(fields, textures...);
+            using F              = typename decltype(views(0, true).first)::FieldType;
+            constexpr bool reuse = requires { typename Op::template Workspace<F, F, true>; };
             static_assert(F::ReadView::Lattice::location == site);
             using Work = typename Op::template Workspace<F, F, reuse>;
             group.forward |= Op::corrected;
@@ -163,6 +166,7 @@ namespace pyro {
             static_assert(std::remove_reference_t<decltype(fields[0])>::location == Location::Cell);
             static_assert(integrator != Integration::Midpoint || Op::limiting == FluxLimit::None);
             workspace_bytes = std::max(workspace_bytes, Op::template Workspace<typename Slots::Field>::byte_count);
+            if constexpr (integrator != Integration::Euler) fields.middle.emplace(execution.stream, execution.pool);
             coupled.emplace_back([this, &fields, &exterior, &terms...](const StageInput& stage) {
                 const auto n   = state.current;
                 const auto src = detail::transport_input(fields, n, stage.input_slot);
@@ -189,7 +193,13 @@ namespace pyro {
 
         template <typename Slots, typename... Terms>
         void add_update(Slots& fields, Terms... terms) {
-            updates.emplace_back([&fields, terms...](int next, StepTime time, cuda::stream_ref stream) { ScalarUpdate::apply(fields[next].write_view(), time.dt, stream, terms(time)...); });
+            updates.emplace_back([&fields, terms...](int next, StepTime time, cuda::stream_ref stream) {
+                const auto sample = [&]<typename Term>(const Term& term) {
+                    if constexpr (std::invocable<const Term&, StepTime>) return term(time);
+                    else return term;
+                };
+                ScalarUpdate::apply(fields[next].write_view(), time.dt, stream, sample(terms)...);
+            });
         }
 
         template <Splitting splitting, typename Slots, typename Source>

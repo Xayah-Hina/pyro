@@ -1,20 +1,20 @@
 #include <Windows.h>
+#include <cuda/devices>
 #include <wincodec.h>
 #include <wrl/client.h>
 
 import std;
 import vulkan;
-import app.scene;
-import app.solver;
+import scene;
 import app.device;
 import app.volume;
 import app.renderer;
 
 namespace pyro::app {
     struct Headless {
-        static void run(Simulation& simulation, const ViewConfig& settings, const wchar_t* path) {
-            Device device(simulation.uuid, false);
-            Volume volume(device, simulation, settings.field, settings.channel, false);
+        static void run(Simulation& simulation, const wchar_t* path) {
+            Device device(simulation.stream.device(), false);
+            Volume volume(device, simulation, 0, false);
             constexpr vk::Extent2D extent{1280, 720};
             Renderer renderer(device, volume, simulation.domain, extent);
             simulation.advance(simulation.stop);
@@ -24,7 +24,7 @@ namespace pyro::app {
             vk::raii::Buffer readback{nullptr};
             auto command = device.command();
             command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-            renderer.render(*command, settings.camera, Output::StraightAlpha);
+            renderer.render(*command, Camera{}, Output::StraightAlpha);
             if (path) {
                 renderer.prepare_transfer(*command);
                 readback                = device.logical.createBuffer({.size = bytes, .usage = vk::BufferUsageFlagBits::eTransferDst});
@@ -83,9 +83,9 @@ namespace pyro::app {
 }
 
 int wmain(int argc, wchar_t** argv) try {
-    if (argc < 2 || argc > 3) throw std::runtime_error("Usage: headless scene.usda [output.png]");
-    const auto scene = pyro::app::Scene::read(argv[1]);
-    pyro::Simulation::run(scene.simulation, [&](auto& simulation) { pyro::app::Headless::run(simulation, scene.view, argc == 3 ? argv[2] : nullptr); });
+    if (argc < 2 || argc > 3) throw std::runtime_error("Usage: headless <scene> [output.png]");
+    const auto run = pyro::select_scene(argv[1]);
+    run(cuda::device_ref{0}, [&](auto& simulation) { pyro::app::Headless::run(simulation, argc == 3 ? argv[2] : nullptr); });
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

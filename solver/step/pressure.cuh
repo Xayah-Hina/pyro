@@ -7,18 +7,14 @@
 #include "types.cuh"
 #include <cuda/buffer>
 #include <optional>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 
 namespace pyro {
-    template <typename Matrix, typename First, typename... Methods>
-        requires detail::ProjectionOperator<Matrix, typename Matrix::Domain>
+    template <typename First, typename... Methods>
     struct PressureStage {
-        using Choices               = std::tuple<First, Methods...>;
-        using Domain                = typename Matrix::Domain;
-        using Operator              = std::remove_cv_t<Matrix>;
+        using Domain                = typename First::Problem::Domain;
         using Potential             = typename Projection<Domain>::Potential;
         static constexpr bool fixed = First::fixed;
         static_assert(((Methods::fixed == fixed) && ...));

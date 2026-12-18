@@ -6,8 +6,8 @@ export module app.volume;
 
 import std;
 import vulkan;
+import simulation;
 import app.device;
-import app.solver;
 
 export namespace pyro::app {
     struct Volume {
@@ -18,12 +18,11 @@ export namespace pyro::app {
         bool pending{};
         CudaVolume cuda;
 
-        Volume(Device& device, const Simulation& simulation, unsigned field, unsigned channel, bool profile)
+        Volume(Device& device, const Simulation& simulation, unsigned channel, bool profile)
             : size{unsigned(simulation.domain.resolution[0]), unsigned(simulation.domain.resolution[1]), unsigned(simulation.domain.resolution[2])},
               density(device, size, vk::Format::eR16Sfloat, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage, true),
               device(device),
               simulation(simulation),
-              source(simulation.fields[field]),
               release(device.command()) {
             vk::ExportSemaphoreCreateInfo share{.handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32};
             const vk::SemaphoreTypeCreateInfo type{.pNext = &share, .semaphoreType = vk::SemaphoreType::eTimeline};
@@ -33,14 +32,14 @@ export namespace pyro::app {
             release.end();
             const std::unique_ptr<void, decltype(&CloseHandle)> memory(device.logical.getMemoryWin32HandleKHR({.memory = *density.memory, .handleType = Image::handle_type}), CloseHandle);
             const std::unique_ptr<void, decltype(&CloseHandle)> semaphore(device.logical.getSemaphoreWin32HandleKHR({.semaphore = *timeline, .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32}), CloseHandle);
-            cuda.bind(memory.get(), semaphore.get(), density.bytes, simulation.domain.resolution, source[simulation.current], channel, simulation.stream.device(), profile);
+            cuda.bind(memory.get(), semaphore.get(), density.bytes, simulation.domain.resolution, simulation.output[simulation.current], channel, simulation.stream.device(), profile);
         }
 
         void publish() {
             const vk::CommandBufferSubmitInfo submit{.commandBuffer = *release};
             const vk::SemaphoreSubmitInfo signal{.semaphore = *timeline, .value = ready + 1, .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
             device.queue.submit2(vk::SubmitInfo2{.commandBufferInfoCount = 1, .pCommandBufferInfos = &submit, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal});
-            cuda.publish(simulation.stream, source[simulation.current], ready + 1);
+            cuda.publish(simulation.stream, simulation.output[simulation.current], ready + 1);
             ready += 2;
             pending = true;
         }
@@ -62,7 +61,6 @@ export namespace pyro::app {
     private:
         Device& device;
         const Simulation& simulation;
-        const std::array<FieldView, 2>& source;
         vk::raii::CommandBuffer release;
     };
 }

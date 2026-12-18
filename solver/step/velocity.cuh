@@ -52,19 +52,21 @@ namespace pyro {
                 if (state.face_prediction == FacePrediction::Independent) (this->*transport_faces)(stage);
         }
 
-        template <typename Op, typename Trace, Filter filter, bool reuse>
+        template <typename Op, typename Trace, Filter filter>
         void use_advection() {
             static_assert(method == Integration::Euler || method == Integration::Midpoint);
-            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<Velocity, Velocity, reuse>::byte_count);
-            transport       = &VelocityStage::advect<Op, Trace, filter, reuse, false>;
+            constexpr bool reuse = requires { typename Op::template Workspace<Velocity, Velocity, true>; };
+            workspace_bytes      = std::max(workspace_bytes, Op::template Workspace<Velocity, Velocity, reuse>::byte_count);
+            transport            = &VelocityStage::advect<Op, Trace, filter, reuse, false>;
         }
 
-        template <typename Op, typename Trace, Filter filter, bool reuse>
+        template <typename Op, typename Trace, Filter filter>
             requires (!mac)
         void use_face_advection() {
             static_assert(method == Integration::Euler || method == Integration::Midpoint);
-            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<Faces, Faces, reuse>::byte_count);
-            transport_faces = &VelocityStage::advect<Op, Trace, filter, reuse, true>;
+            constexpr bool reuse = requires { typename Op::template Workspace<Faces, Faces, true>; };
+            workspace_bytes      = std::max(workspace_bytes, Op::template Workspace<Faces, Faces, reuse>::byte_count);
+            transport_faces      = &VelocityStage::advect<Op, Trace, filter, reuse, true>;
         }
 
         template <typename Op>

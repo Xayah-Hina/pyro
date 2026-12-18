@@ -1,5 +1,5 @@
-#ifndef PYRO_SOLVER_STEP_TIME_STEP_CUH
-#define PYRO_SOLVER_STEP_TIME_STEP_CUH
+#ifndef PYRO_SOLVER_STEP_ADAPTIVE_STEP_CUH
+#define PYRO_SOLVER_STEP_ADAPTIVE_STEP_CUH
 #include "solver/core/reduction.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/grid/control_volume.cuh"
@@ -23,10 +23,10 @@ namespace pyro {
     };
 
     template <typename Faces, bool dual>
-    struct TimeStep {
+    struct AdaptiveStep {
         using Cell = Field<typename Faces::Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
 
-        TimeStep(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+        AdaptiveStep(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : stream(stream),
               data(stream, pool.as_ref(), sizeof(Rates) + scratch_bytes, cuda::no_init),
               host(cuda::make_pinned_buffer<Rates>(stream, 1, cuda::no_init)) {}

@@ -2,11 +2,9 @@
 #define PYRO_SOLVER_STEP_STATE_CUH
 #include "solver/fluid/advection_boundary.cuh"
 #include "solver/fluid/integration.cuh"
-#include "solver/fluid/source.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "types.cuh"
-#include <array>
 #include <concepts>
 #include <cuda/memory_pool>
 #include <cuda/stream>
@@ -42,14 +40,9 @@ namespace pyro {
         FieldType slots[2];
         std::optional<FieldType> middle, half;
         AdvectionValues<typename FieldType::Value> exterior{};
-        std::optional<Dissipation> decay;
-        std::array<std::optional<Texture>, 2> textures;
 
-        FieldState(bool multi, cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            : slots{{stream, pool}, {stream, pool}} {
-            if constexpr (staged)
-                if (multi) middle.emplace(stream, pool);
-        }
+        FieldState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            : slots{{stream, pool}, {stream, pool}} {}
 
         FieldType& operator[](int i) { return i == detail::intermediate_slot ? *middle : slots[i]; }
         const FieldType& operator[](int i) const { return i == detail::intermediate_slot ? *middle : slots[i]; }
@@ -103,15 +96,16 @@ namespace pyro {
         using FaceVelocity        = Faces;
         static constexpr bool mac = false;
 
-        FacePrediction face_prediction{};
+        const FacePrediction face_prediction;
         Cells cell[2];
         Faces face[2];
         std::optional<Cells> intermediate_cells, split_cells;
         std::optional<Faces> intermediate_faces, split_faces;
         int current{};
 
-        CellState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            : cell{{stream, pool}, {stream, pool}},
+        CellState(FacePrediction face_prediction, cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            : face_prediction(face_prediction),
+              cell{{stream, pool}, {stream, pool}},
               face{{stream, pool}, {stream, pool}} {}
 
         Faces& faces(int slot) {

@@ -1,5 +1,7 @@
 module;
 #include <Windows.h>
+#include <cuda/devices>
+#include <cuda_runtime_api.h>
 
 export module app.device;
 
@@ -16,7 +18,11 @@ export namespace pyro::app {
         vk::raii::CommandPool pool{nullptr};
         std::uint32_t family{};
 
-        Device(const std::array<unsigned char, 16>& uuid, bool windowed) {
+        Device(cuda::device_ref cuda_device, bool windowed) {
+            cudaDeviceProp properties{};
+            if (const auto status = cudaGetDeviceProperties(&properties, cuda_device.get()); status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            const auto uuid = std::bit_cast<std::array<unsigned char, 16>>(properties.uuid);
+
             std::wstring path(32768, L'\0');
             const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
             if (!length) throw std::system_error(GetLastError(), std::system_category());

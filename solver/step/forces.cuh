@@ -47,7 +47,7 @@ namespace pyro {
 
         template <typename... Slots>
         static auto buoyancy(auto lift, const Slots&... fields) {
-            return [lift, &fields...](int current, int input, double t) { return lift(t).bind(detail::transport_input(fields, current, input)...); };
+            return [lift, &fields...](int current, int input, double t) { return sample(lift, current, input, t).bind(detail::transport_input(fields, current, input)...); };
         }
 
         template <VelocityMode mode, typename Source>
