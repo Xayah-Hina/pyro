@@ -50,10 +50,15 @@ namespace pyro {
         }
 
         template <typename Target>
-        void project_initial(InitialGuess guess, const BoundaryValues<float>& values, Target target) {
-            execution.checked = true;
+        void initialize_velocity(bool project_initial, const BoundaryValues<float>& values, Target target, InitialGuess guess = InitialGuess::Zero) {
             const StageInput initial{{}, {}, 0, state.current, state.current, state.current, true};
-            pressure.project(velocity, initial, values, target, guess);
+            if (project_initial) {
+                execution.checked = true;
+                pressure.project(velocity, initial, values, target, guess);
+            } else {
+                if (pressure.regular_guess == InitialGuess::Existing) pressure.phi.fill(0.f, execution.stream);
+                pressure.prepare_faces(velocity, initial, values, true);
+            }
         }
 
         template <Submission submission, typename Boundary, typename Target>

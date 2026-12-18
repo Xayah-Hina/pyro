@@ -37,7 +37,7 @@ static const float extinction = 105.0;
     }
 }
 
-[shader("compute")][numthreads(8, 8, 1)] void volume(uint3 id : SV_DispatchThreadID) {
+    [shader("compute")][numthreads(8, 8, 1)] void volume(uint3 id : SV_DispatchThreadID) {
     uint2 size;
     color.GetDimensions(size.x, size.y);
     if (any(id.xy >= size)) return;

@@ -4,6 +4,7 @@
 #include "solver/fluid/integration.cuh"
 #include "solver/fluid/projection.cuh"
 #include "solver/fluid/state.cuh"
+#include <cuda/buffer>
 #include <optional>
 #include <tuple>
 #include <type_traits>
@@ -24,6 +25,7 @@ namespace pyro {
         const Projection<Domain> projection;
         Potential phi;
         std::optional<Potential> inverse;
+        InitialGuess regular_guess{};
         std::size_t workspace_bytes{};
 
         PressureStage(const FlowConditions& conditions, StepExecution& execution)
@@ -53,13 +55,28 @@ namespace pyro {
                 if (velocity.prediction == Prediction::Incremental) projection.template reconstruct_faces<detail::Defect::Save>(velocity.at(slot).read_view(), velocity.faces(slot).write_view(), boundary, execution.stream, nullptr);
         }
 
+        template <typename Velocity>
+        auto prepare_faces(Velocity& velocity, const StageInput& stage, const BoundaryValues<float>& values, bool initial) {
+            const auto slot   = stage.output;
+            const auto faces  = velocity.faces(slot).write_view();
+            const auto stream = execution.stream;
+            if constexpr (Velocity::mac) projection.boundary.prepare_faces(faces, values, stream);
+            else if (!initial && velocity.prediction == Prediction::Independent) projection.boundary.prepare_faces(faces, values, stream);
+            else if (initial || velocity.prediction != Prediction::Incremental) projection.template reconstruct_faces<detail::Defect::Reconstruct>(velocity.at(slot).read_view(), faces, values, stream, nullptr);
+            else if (stage.input == slot) projection.template reconstruct_faces<detail::Defect::Restore>(velocity.at(slot).read_view(), faces, values, stream, nullptr);
+            else {
+                const auto history = detail::FaceHistory{velocity.at(stage.base).read_view(), velocity.at(stage.input).read_view(), velocity.faces(stage.base).read_view(), velocity.faces(stage.input).read_view(), stage.scheme.blend};
+                projection.template reconstruct_faces<detail::Defect::Increment>(velocity.at(slot).read_view(), faces, values, stream, history);
+            }
+            return faces;
+        }
+
         template <typename Velocity, typename Target>
         void project(Velocity& velocity, const StageInput& stage, const BoundaryValues<float>& values, Target target, std::optional<InitialGuess> initial) {
-            const auto faces  = velocity.faces(stage.output).write_view();
+            const auto faces  = prepare_faces(velocity, stage, values, initial.has_value());
             const auto guess  = initial.value_or(regular_guess);
             const auto number = execution.submitted + !initial;
             const auto stream = execution.stream;
-            prepare_faces(velocity, stage, faces, values, initial.has_value());
 
             std::visit(
                 [&](const auto& iteration) {
@@ -93,23 +110,8 @@ namespace pyro {
     private:
         StepExecution& execution;
         std::optional<std::variant<First, Methods...>> solver;
-        InitialGuess regular_guess{};
-        cuda::buffer<std::byte, cuda::mr::device_accessible> reports;
+        cuda::device_buffer<std::byte> reports;
         std::optional<decltype(cuda::make_pinned_buffer<std::byte>(std::declval<cuda::stream_ref>(), std::size_t{}, cuda::no_init))> pinned;
-
-        template <typename Velocity, typename Faces>
-        void prepare_faces(Velocity& velocity, const StageInput& stage, Faces faces, const BoundaryValues<float>& values, bool initial) {
-            const auto slot   = stage.output;
-            const auto stream = execution.stream;
-            if constexpr (Velocity::mac) projection.boundary.prepare_faces(faces, values, stream);
-            else if (!initial && velocity.prediction == Prediction::Independent) projection.boundary.prepare_faces(faces, values, stream);
-            else if (initial || velocity.prediction != Prediction::Incremental) projection.template reconstruct_faces<detail::Defect::Reconstruct>(velocity.at(slot).read_view(), faces, values, stream, nullptr);
-            else if (stage.input == slot) projection.template reconstruct_faces<detail::Defect::Restore>(velocity.at(slot).read_view(), faces, values, stream, nullptr);
-            else {
-                const auto history = detail::FaceHistory{velocity.at(stage.base).read_view(), velocity.at(stage.input).read_view(), velocity.faces(stage.base).read_view(), velocity.faces(stage.input).read_view(), stage.scheme.blend};
-                projection.template reconstruct_faces<detail::Defect::Increment>(velocity.at(slot).read_view(), faces, values, stream, history);
-            }
-        }
     };
 }
 #endif

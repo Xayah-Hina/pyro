@@ -3,6 +3,7 @@
 #include "config.cuh"
 #include <array>
 #include <cstdint>
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 #include <functional>
 #include <vector>
@@ -20,7 +21,7 @@ namespace pyro {
     };
 
     struct Simulation {
-        cudaStream_t stream;
+        cuda::stream_ref stream;
         std::array<unsigned char, 16> uuid;
         DomainGeometry domain;
         VectorLayout layout;
@@ -31,6 +32,12 @@ namespace pyro {
         double time{};
         std::function<void(Duration)> advance;
         std::function<void()> check;
+
+        Simulation(cuda::stream_ref stream, const cudaUUID_t& uuid, const SimulationConfig& config, const int& current);
+        Simulation(const Simulation&)            = delete;
+        Simulation& operator=(const Simulation&) = delete;
+        Simulation(Simulation&&)                 = delete;
+        Simulation& operator=(Simulation&&)      = delete;
 
         static void run(const SimulationConfig& config, const std::function<void(Simulation&)>& execute);
     };

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
+#include <cuda/cmath>
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda/std/tuple>
@@ -66,13 +68,14 @@ namespace pyro {
         template <typename Field>
         struct Validity {
             static constexpr auto n               = Field::ReadView::Lattice::active_box.extent;
-            static constexpr std::size_t words    = static_cast<std::size_t>((n.x + 31) / 32) * n.y * n.z;
+            static constexpr int words_per_row    = cuda::ceil_div(n.x, 32);
+            static constexpr std::size_t words    = static_cast<std::size_t>(words_per_row) * n.y * n.z;
             static constexpr std::size_t elements = Field::ReadView::Lattice::active_box.size() * (std::same_as<typename Field::Value, float3> ? 3 : 1);
 
             template <Axis>
             static constexpr std::size_t offset = 0;
 
-            __device__ static int word(int3 i) { return (i.x >> 5) + ((n.x + 31) / 32) * (i.y + n.y * i.z); }
+            __device__ static int word(int3 i) { return (i.x >> 5) + words_per_row * (i.y + n.y * i.z); }
 
             __device__ static bool test(const unsigned* bits, int3 i) { return (bits[word(i)] & (1u << (i.x & 31))) != 0; }
         };
@@ -97,10 +100,10 @@ namespace pyro {
         enum struct AdvectionPass : unsigned char { Predict, Reverse, Finish };
 
         template <typename Scheme, AdvectionPass pass, Axis axis, bool record, typename Write, typename Paths, typename Rules, typename Values, typename Read, typename Intermediate, typename Error>
-        __global__ void advect_field(Write dst, Paths paths, Rules rules, Values values, unsigned* prediction, unsigned* correction, Read src, Intermediate intermediate, Error error) {
+        __global__ void advect_field(Block3D::Config config, Write dst, Paths paths, Rules rules, Values values, unsigned* prediction, unsigned* correction, Read src, Intermediate intermediate, Error error) {
             constexpr auto n     = Write::Lattice::active_box.extent;
-            constexpr auto block = Block3D<32, 4, 2>::threads;
-            const int3 index     = Block3D<32, 4, 2>::index();
+            constexpr auto block = Block3D::threads;
+            const int3 index     = cuda::gpu_thread.index_as<int>(cuda::grid, config);
             if constexpr (n.y % block.y != 0)
                 if (index.y >= n.y) return;
             if constexpr (n.z % block.z != 0)
@@ -113,7 +116,7 @@ namespace pyro {
             }
             if constexpr (record) {
                 const unsigned bits = __ballot_sync(0xffffffffu, valid);
-                if (!threadIdx.x) {
+                if (cuda::gpu_thread.rank(cuda::warp) == 0) {
                     auto* output                                             = pass == AdvectionPass::Predict ? prediction : correction;
                     output[Validity<typename Write::FieldType>::word(index)] = bits;
                 }
@@ -368,9 +371,7 @@ namespace pyro {
             static_assert(std::same_as<typename Paths::Domain, typename Write::FieldType::Domain>);
             constexpr bool record = corrected && (pass == detail::AdvectionPass::Predict || (pass == detail::AdvectionPass::Reverse && store_correction));
             const auto plane      = [&]<Axis a>(auto target, auto source, auto temp, auto delta) {
-                constexpr auto n      = decltype(target)::Lattice::active_box.extent;
-                constexpr auto block  = Block3D<32, 4, 2>::threads;
-                constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
+                constexpr auto config = Block3D::config(decltype(target)::Lattice::active_box.extent);
                 auto* p               = prediction;
                 auto* c               = correction;
                 if constexpr (corrected && std::is_void_v<typename Write::Lattice>) {
@@ -382,7 +383,7 @@ namespace pyro {
                         if constexpr (pass == detail::AdvectionPass::Finish) c += detail::Validity<typename Error::FieldType>::template offset<a>;
                     }
                 }
-                detail::advect_field<Advection, pass, a, record><<<blocks, block, 0, stream.get()>>>(target, paths, rules, values, p, c, source, temp, delta);
+                cuda::launch(stream, config, detail::advect_field<Advection, pass, a, record, decltype(target), Paths, Rules, Values, decltype(source), decltype(temp), decltype(delta)>, target, paths, rules, values, p, c, source, temp, delta);
             };
             if constexpr (std::is_void_v<typename Write::Lattice>) {
                 const auto submit = [&]<Axis a>() { plane.template operator()<a>(component<a>(dst), component<a>(src), component<a>(intermediate), component<a>(error)); };

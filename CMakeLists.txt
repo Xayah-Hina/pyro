@@ -22,7 +22,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ============================================================================
 # CUDA solver
 # ============================================================================
-find_package(CUDAToolkit 13 REQUIRED)
+find_package(CUDAToolkit 13.2 REQUIRED)
 
 add_library(pyro_solver STATIC
         solver/core/types.cuh
@@ -83,10 +83,10 @@ add_library(pyro_solver STATIC
         solver/execution_status.cuh
         solver/config.cuh
         solver/specializations.cuh
-        solver/initialization.cuh
         solver/simulation.cuh
         solver/simulation.cu)
 target_include_directories(pyro_solver PUBLIC "${PROJECT_SOURCE_DIR}")
+target_compile_options(pyro_solver PUBLIC "$<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>")
 target_link_libraries(pyro_solver PUBLIC CUDA::cudart)
 set_source_files_properties(solver/simulation.cu PROPERTIES COMPILE_OPTIONS --split-compile=12)
 

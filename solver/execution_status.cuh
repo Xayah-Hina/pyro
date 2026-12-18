@@ -2,8 +2,11 @@
 #define PYRO_SOLVER_EXECUTION_STATUS_CUH
 #include "solver/numerics/linear/solve_control.cuh"
 #include <cstdint>
+#include <cuda/algorithm>
 #include <cuda/buffer>
+#include <cuda/launch>
 #include <cuda/memory_pool>
+#include <cuda/std/span>
 #include <cuda/stream>
 #include <stdexcept>
 #include <string>
@@ -49,7 +52,7 @@ namespace pyro {
 
             __device__ bool failed() const {
                 if (!solve_failed(report->status)) return false;
-                if (!(blockIdx.x | blockIdx.y | blockIdx.z | threadIdx.x | threadIdx.y | threadIdx.z)) first->record(*report, StepOperation::Pressure, step, stage, 0, 0);
+                if (cuda::gpu_thread.rank(cuda::grid) == 0) first->record(*report, StepOperation::Pressure, step, stage, 0, 0);
                 return true;
             }
         };
@@ -58,8 +61,8 @@ namespace pyro {
     struct StepExecution {
         cuda::stream_ref stream;
         cuda::device_memory_pool& pool;
-        cuda::buffer<std::byte, cuda::mr::device_accessible> scratch, diffusion;
-        cuda::buffer<ExecutionStatus, cuda::mr::device_accessible> failures;
+        cuda::device_buffer<std::byte> scratch, diffusion;
+        cuda::device_buffer<ExecutionStatus> failures;
         ExecutionStatus failure{};
         std::uint64_t submitted{};
         bool checked{};
@@ -75,9 +78,8 @@ namespace pyro {
             if (bytes) scratch = cuda::make_buffer<std::byte>(stream, pool.as_ref(), bytes, cuda::no_init);
             if (reports) diffusion = cuda::make_buffer<std::byte>(stream, pool.as_ref(), reports, cuda::no_init);
             if (fixed || reports) {
-                failures         = cuda::make_buffer<ExecutionStatus>(stream, pool.as_ref(), 1, cuda::no_init);
-                const auto error = cudaMemsetAsync(failures.data(), 0, sizeof(ExecutionStatus), stream.get());
-                if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+                failures = cuda::make_buffer<ExecutionStatus>(stream, pool.as_ref(), 1, cuda::no_init);
+                cuda::fill_bytes(stream, failures, 0);
             }
         }
 
@@ -85,7 +87,7 @@ namespace pyro {
         void record_diffusion(StepOperation operation, int stage, int field) {
             const int count     = operation == StepOperation::Diffusion ? 1 : 3;
             const auto* records = reinterpret_cast<const Report*>(diffusion.data());
-            detail::record_diffusion<<<1, 1, 0, stream.get()>>>(failures.data(), records, count, operation, submitted + 1, stage, field);
+            cuda::launch(stream, cuda::distribute<1>(1), detail::record_diffusion<Report>, failures.data(), records, count, operation, submitted + 1, stage, field);
             if (checked) check();
         }
 
@@ -95,8 +97,7 @@ namespace pyro {
                 result = failure;
                 return;
             }
-            const auto error = cudaMemcpyAsync(&result, failures.data(), sizeof(ExecutionStatus), cudaMemcpyDeviceToHost, stream.get());
-            if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+            cuda::copy_bytes(stream, failures, cuda::std::span{&result, 1}, {.src_access_order = cuda::source_access_order::stream});
         }
 
         void check() {

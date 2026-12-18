@@ -3,6 +3,8 @@
 #include "field.cuh"
 #include "types.cuh"
 #include <concepts>
+#include <cuda/cmath>
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda/stream>
@@ -57,6 +59,9 @@ namespace pyro {
 
     template <typename Lattice, Axis axis>
     struct BoundaryAxis : FieldAxis<Lattice, axis> {
+        static constexpr auto block   = cuda::block_dims<32, 8>();
+        static constexpr auto threads = cuda::gpu_thread.dims(cuda::block, cuda::make_hierarchy(block));
+
         template <GhostRegion region>
         __host__ __device__ static constexpr IndexBox plane() {
             constexpr auto active  = Lattice::active_box;
@@ -68,19 +73,21 @@ namespace pyro {
         }
 
         template <GhostRegion region>
-        static constexpr dim3 blocks(int depth) {
+        static constexpr auto config(int depth) {
             constexpr auto n = plane<region>().extent;
-            return {(n.x + 31u) / 32u, (n.y + 7u) / 8u, static_cast<unsigned>(depth)};
+            const dim3 grid{cuda::ceil_div(n.x, threads.x), cuda::ceil_div(n.y, threads.y), static_cast<unsigned>(depth)};
+            return cuda::make_config(cuda::grid_dims(grid), block);
         }
 
         template <GhostRegion region>
         __device__ static bool thread_index(int layer, int3& index) {
             constexpr auto box = plane<region>();
-            const int u        = blockIdx.x * 32 + threadIdx.x;
-            const int v        = blockIdx.y * 8 + threadIdx.y;
-            if constexpr (box.extent.x % 32 != 0)
+            const auto p       = cuda::gpu_thread.index_as<int>(cuda::grid);
+            const int u        = p.x;
+            const int v        = p.y;
+            if constexpr (box.extent.x % threads.x != 0)
                 if (u >= box.extent.x) return false;
-            if constexpr (box.extent.y % 8 != 0)
+            if constexpr (box.extent.y % threads.y != 0)
                 if (v >= box.extent.y) return false;
             if constexpr (axis == Axis::X) index = {layer, u, v};
             if constexpr (axis == Axis::Y) index = {u + box.first.x, layer, v};
@@ -96,7 +103,7 @@ namespace pyro {
         __global__ void constrain_planes(View field, unsigned mask, T low, T high) {
             constexpr int channels = sizeof(T) / sizeof(float);
             constexpr unsigned all = (1u << channels) - 1;
-            const bool upper       = (mask & all) == 0 || blockIdx.z != 0;
+            const bool upper       = (mask & all) == 0 || cuda::block.index(cuda::grid).z != 0;
             int3 index;
             if (!BoundaryAxis<typename View::Lattice, axis>::template thread_index<GhostRegion::Faces>(upper ? BoundaryAxis<typename View::Lattice, axis>::length : 0, index)) return;
             const unsigned selected = upper ? mask >> channels : mask & all;
@@ -119,7 +126,7 @@ namespace pyro {
 
         template <Axis axis, GhostRegion region, typename View, typename Rules, typename Values>
         __global__ void fill_planes(View field, Rules boundary, Values values) {
-            const int layer = static_cast<int>(blockIdx.z) - BoundaryAxis<typename View::Lattice, axis>::lower;
+            const int layer = cuda::block.index_as<int>(cuda::grid).z - BoundaryAxis<typename View::Lattice, axis>::lower;
             int3 index;
             if (!BoundaryAxis<typename View::Lattice, axis>::template thread_index<region>(layer < 0 ? layer : BoundaryAxis<typename View::Lattice, axis>::count + layer, index)) return;
             field.store(index, boundary.template load_ghost<axis, region>(field, index, values));
@@ -128,7 +135,7 @@ namespace pyro {
         template <Axis axis, typename View, typename Maps>
         __global__ void reflect_planes(View field, Maps low, Maps high) {
             using Geometry   = BoundaryAxis<typename View::Lattice, axis>;
-            const bool upper = blockIdx.z >= Geometry::lower;
+            const bool upper = cuda::block.index(cuda::grid).z >= Geometry::lower;
             int3 index;
             if (!Geometry::template thread_index<GhostRegion::Faces>(upper ? Geometry::count : -1, index)) return;
             int3 source                 = index;
@@ -169,8 +176,8 @@ namespace pyro {
                     if (!mask) return;
                     constexpr unsigned all = (1u << channels) - 1;
                     const int depth        = (mask & all) && (mask >> channels) ? 2 : 1;
-                    const auto blocks      = BoundaryAxis<typename View::Lattice, axis>::template blocks<GhostRegion::Faces>(depth);
-                    detail::constrain_planes<axis><<<blocks, dim3(32, 8), 0, stream.get()>>>(field, mask, low, high);
+                    const auto config      = BoundaryAxis<typename View::Lattice, axis>::template config<GhostRegion::Faces>(depth);
+                    cuda::launch(stream, config, detail::constrain_planes<axis, T, View>, field, mask, low, high);
                 }
             };
             apply.template operator()<Axis::X>();
@@ -184,16 +191,16 @@ namespace pyro {
                 using Geometry      = BoundaryAxis<typename View::Lattice, axis>;
                 constexpr int depth = Geometry::lower + Geometry::upper;
                 if constexpr (depth != 0) {
-                    constexpr auto blocks = Geometry::template blocks<region>(depth);
+                    constexpr auto config = Geometry::template config<region>(depth);
                     if constexpr (region == GhostRegion::Faces && Geometry::lower <= 1 && Geometry::upper <= 1 && std::same_as<Provider, BoundaryValues<T>>) {
                         cuda::std::array<Affine, channels> low{}, high{};
                         constexpr float distance = Geometry::on_grid ? Geometry::spacing : .5f * Geometry::spacing;
                         if ((!Geometry::lower || reflection(axis, Side::Low, Geometry::on_grid, distance, data, low)) && (!Geometry::upper || reflection(axis, Side::High, Geometry::on_grid, distance, data, high))) {
-                            detail::reflect_planes<axis><<<blocks, dim3(32, 8), 0, stream.get()>>>(field, low, high);
+                            cuda::launch(stream, config, detail::reflect_planes<axis, View, decltype(low)>, field, low, high);
                             return;
                         }
                     }
-                    detail::fill_planes<axis, region><<<blocks, dim3(32, 8), 0, stream.get()>>>(field, *this, data);
+                    cuda::launch(stream, config, detail::fill_planes<axis, region, View, Boundary, Provider>, field, *this, data);
                 }
             };
             fill.template operator()<Axis::X>(values);

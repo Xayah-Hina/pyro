@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cuda/buffer>
+#include <cuda/launch>
 #include <cuda/memory_pool>
 #include <cuda/stream>
 #include <type_traits>
@@ -18,7 +19,7 @@ namespace pyro {
         __global__ void subtract_cell_mean(Write field, const T* mean, Guard enabled) {
             if constexpr (!std::is_null_pointer_v<Guard>)
                 if (!*enabled) return;
-            const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            const unsigned i = cuda::gpu_thread.index(cuda::grid).x;
             if (i >= Mean::count) return;
             const int3 index = Mean::index(i);
             field.store(index, static_cast<float>(T(field.load(index)) - *mean));
@@ -33,7 +34,7 @@ namespace pyro {
         static constexpr std::size_t scratch_bytes = Reduce::template byte_count<T>;
 
         cuda::stream_ref stream;
-        cuda::buffer<std::byte, cuda::mr::device_accessible> scratch;
+        cuda::device_buffer<std::byte> scratch;
 
         CellMean(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : stream(stream),
@@ -64,7 +65,7 @@ namespace pyro {
         template <detail::MeanCell<Domain, true> Write, typename Guard>
         static void remove(Write field, T* output, std::byte* workspace, cuda::stream_ref stream, Guard enabled) {
             Reduce::template apply<false>(Sum<Write>{field}, output, workspace, stream, enabled);
-            detail::subtract_cell_mean<CellMean><<<(count + threads - 1) / threads, threads, 0, stream.get()>>>(field, output, enabled);
+            cuda::launch(stream, cuda::distribute<threads>(count), detail::subtract_cell_mean<CellMean, Write, T, Guard>, field, output, enabled);
         }
 
         template <detail::MeanCell<Domain, false> Read>

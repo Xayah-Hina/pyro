@@ -5,6 +5,7 @@
 #include "solver/grid/field.cuh"
 #include "solver/grid/vector_field.cuh"
 #include <concepts>
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda/stream>
@@ -24,10 +25,10 @@ namespace pyro {
                                                                                                   : View::FieldType::vector_layout;
 
         template <typename Ops, Operation op, Axis axis, Placement placement, Axis other, Placement other_placement, typename Read, typename Write, typename... BC>
-        __global__ void apply_operator(Read src, Write dst, BC... bc) {
+        __global__ void apply_operator(Block3D::Config config, Read src, Write dst, BC... bc) {
             constexpr auto n = Write::Lattice::active_box.extent;
-            const int3 index = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, n)) return;
+            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, n)) return;
             if constexpr (op == Operation::First) dst.store(index, Ops::template derivative<axis, placement>(src, index, bc...));
             if constexpr (op == Operation::Second) dst.store(index, Ops::template second_derivative<axis>(src, index, bc...));
             if constexpr (op == Operation::Mixed) dst.store(index, Ops::template mixed_derivative<axis, other, placement, other_placement>(src, index, bc...));
@@ -227,10 +228,8 @@ namespace pyro {
 
         template <detail::Operation op, Axis axis, Placement placement, Axis other, Placement other_placement, typename Read, typename Write, typename... BC>
         static void launch(Read src, Write dst, cuda::stream_ref stream, const BC&... bc) {
-            constexpr auto n      = Write::Lattice::active_box.extent;
-            constexpr auto block  = Block3D<32, 4, 2>::threads;
-            constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
-            detail::apply_operator<DifferentialOperators, op, axis, placement, other, other_placement><<<blocks, block, 0, stream.get()>>>(src, dst, bc...);
+            constexpr auto config = Block3D::config(Write::Lattice::active_box.extent);
+            cuda::launch(stream, config, detail::apply_operator<DifferentialOperators, op, axis, placement, other, other_placement, Read, Write, BC...>, src, dst, bc...);
         }
     };
 }

@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_FLUID_FLOW_BOUNDARY_CUH
 #include "solver/grid/boundary.cuh"
 #include "types.cuh"
+#include <cuda/launch>
 #include <cuda/stream>
 
 namespace pyro {
@@ -26,7 +27,7 @@ namespace pyro {
             constexpr auto n     = Face::Lattice::Domain::resolution;
             constexpr int width  = axis == Axis::X ? n.y : n.x;
             constexpr int height = axis == Axis::Z ? n.y : n.z;
-            const int i          = blockIdx.x * blockDim.x + threadIdx.x;
+            const int i          = cuda::gpu_thread.index_as<int>(cuda::grid).x;
             if (i >= width * height) return;
             const int a = i % width;
             const int b = i / width;
@@ -71,7 +72,7 @@ namespace pyro {
                 const unsigned fixed = (this->fixed >> (2 * static_cast<int>(axis))) & 3u;
                 if (!fixed) return;
                 constexpr int count = Faces::FieldType::Domain::template index_box<Location::Cell>().size() / FieldAxis<typename decltype(face)::Lattice, axis>::length;
-                detail::constrain_normal_faces<axis><<<(count + 255) / 256, 256, 0, stream.get()>>>(face, fixed, normal.at(axis, Side::Low), normal.at(axis, Side::High));
+                cuda::launch(stream, cuda::distribute<256>(count), detail::constrain_normal_faces<axis, decltype(face)>, face, fixed, normal.at(axis, Side::Low), normal.at(axis, Side::High));
             };
             prepare.template operator()<Axis::X>(faces.x);
             prepare.template operator()<Axis::Y>(faces.y);

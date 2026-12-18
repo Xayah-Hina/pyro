@@ -5,6 +5,7 @@
 #include "solver/numerics/difference.cuh"
 #include <cmath>
 #include <cstddef>
+#include <cuda/launch>
 #include <cuda/stream>
 #include <optional>
 #include <type_traits>
@@ -80,9 +81,9 @@ namespace pyro {
         };
 
         template <typename FieldType>
-        __global__ void compute_vorticity(FieldType field) {
+        __global__ void compute_vorticity(Block3D::Config config, FieldType field) {
             int3 index;
-            if (!source_index(FieldType::Cell::active_box, index)) return;
+            if (!source_index(config, FieldType::Cell::active_box, index)) return;
             const auto w          = field.curl(index);
             const float magnitude = sqrtf(w.x * w.x + w.y * w.y + w.z * w.z);
             if constexpr (FieldType::cached) field.data.store(index, {w.x, w.y, w.z, magnitude});
@@ -101,12 +102,10 @@ namespace pyro {
 
         template <typename Faces>
         auto prepare(Faces faces, std::byte* workspace, cuda::stream_ref stream) const {
-            constexpr auto n      = Faces::FieldType::Domain::resolution;
-            constexpr auto b      = Block3D<32, 4, 2>::threads;
-            constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
+            constexpr auto config = Block3D::config(Faces::FieldType::Domain::resolution);
             const float h         = reference_length.value_or(Faces::FieldType::Domain::isotropic ? Faces::FieldType::Domain::spacing.x : std::cbrt(Faces::FieldType::Domain::cell_volume));
             detail::ConfinementField<storage, Faces> sample{faces, {{reinterpret_cast<typename detail::ConfinementField<storage, Faces>::Cell::Format::Element*>(workspace)}}, strength * h, epsilon};
-            detail::compute_vorticity<<<blocks, b, 0, stream.get()>>>(sample);
+            cuda::launch(stream, config, detail::compute_vorticity<decltype(sample)>, sample);
             return sample;
         }
     };

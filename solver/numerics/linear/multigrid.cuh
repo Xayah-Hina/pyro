@@ -9,9 +9,10 @@
 #include <array>
 #include <concepts>
 #include <cstddef>
-#include <cuda/std/cmath>
+#include <cuda/algorithm>
+#include <cuda/cmath>
+#include <cuda/std/span>
 #include <cuda/stream>
-#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -25,7 +26,7 @@ namespace pyro {
             static constexpr auto h    = Domain::spacing;
             static constexpr int3 resolution{n.x / ratio, n.y / ratio, n.z / ratio};
             static constexpr float3 origin = Domain::origin;
-            static constexpr float3 spacing{h.x * ratio, h.y * ratio, h.z * ratio};
+            static constexpr float3 spacing{h.x * ratio, h.y* ratio, h.z* ratio};
         };
     }
 
@@ -257,8 +258,7 @@ namespace pyro {
             const auto inspect = [&]<bool initial>(int cycles) {
                 Mean<0>::Reduce::template apply<false>(Inspect < initial, initial && zero, Rhs, Write > {op, rhs, solution, cycles, absolute, relative, tolerance, cycles == limit}, report, work.scratch, stream, nullptr);
                 if constexpr (tolerance) {
-                    const auto error = cudaMemcpyAsync(host, report, sizeof(Report), cudaMemcpyDeviceToHost, stream.get());
-                    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+                    cuda::copy_bytes(stream, cuda::std::span{report, 1}, cuda::std::span{host, 1}, {.src_access_order = cuda::source_access_order::stream});
                     stream.sync();
                     return host->status != SolveStatus::Running;
                 } else return false;
@@ -286,7 +286,7 @@ namespace pyro {
             std::array<std::size_t, levels + 1> result{};
             std::size_t bytes = Mean<0>::count * sizeof(float);
             for (int i = 0; i < levels; ++i) {
-                const auto stride = (bytes + alignment - 1) / alignment * alignment;
+                const auto stride = cuda::round_up(bytes, alignment);
                 result[i + 1]     = result[i] + (i == 0 ? 1 : 3) * stride;
                 bytes /= 8;
             }

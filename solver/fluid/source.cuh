@@ -5,6 +5,7 @@
 #include "types.cuh"
 #include <cmath>
 #include <concepts>
+#include <cuda/launch>
 #include <cuda/stream>
 #include <numbers>
 #include <type_traits>
@@ -12,9 +13,9 @@
 namespace pyro {
     namespace detail {
         template <typename Write, typename... Terms>
-        __global__ void update_scalar(Write field, IndexBox region, float dt, Terms... terms) {
+        __global__ void update_scalar(Block3D::Config config, Write field, IndexBox region, float dt, Terms... terms) {
             int3 index;
-            if (!source_index(region, index)) return;
+            if (!source_index(config, region, index)) return;
             float value       = field.load(index);
             const auto update = [&](const auto& term) {
                 if constexpr (std::same_as<std::remove_cvref_t<decltype(term)>, float>) value *= term;
@@ -89,13 +90,11 @@ namespace pyro {
             const auto box = detail::source_region<typename Write::Lattice>(terms...);
             const auto n   = box.extent;
             if (n.x <= 0 || n.y <= 0 || n.z <= 0) return;
-            constexpr auto b   = Block3D<32, 4, 2>::threads;
-            const auto blocks  = Block3D<32, 4, 2>::blocks(n);
             const auto prepare = [dt](const auto& term) {
                 if constexpr (requires { term.factor(dt); }) return term.factor(dt);
                 else return term;
             };
-            detail::update_scalar<<<blocks, b, 0, stream.get()>>>(field, box, dt, prepare(terms)...);
+            cuda::launch(stream, Block3D::config(n), detail::update_scalar<Write, decltype(prepare(terms))...>, field, box, dt, prepare(terms)...);
         }
     };
 }

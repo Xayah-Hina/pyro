@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
+#include <cuda/algorithm>
 #include <cuda/buffer>
-#include <cuda/std/cmath>
+#include <cuda/cmath>
+#include <cuda/launch>
+#include <cuda/std/span>
 #include <cuda/stream>
-#include <stdexcept>
 #include <type_traits>
 
 namespace pyro {
@@ -32,7 +34,7 @@ namespace pyro {
 
         template <unsigned count, bool projected, bool reset, bool eager, typename State>
         __global__ void krylov_direction(float* direction, const float* z, const State* state) {
-            const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            const unsigned i = cuda::gpu_thread.index(cuda::grid).x;
             if (i >= count) return;
             if (!state->active() && !(eager && state->report.status == SolveStatus::Converged)) return;
             float value = z[i];
@@ -56,7 +58,7 @@ namespace pyro {
         template <typename MG>
         struct MultigridWorkspace {
             static constexpr std::size_t alignment  = std::max(Workspace::alignment, MG::Workspace::alignment);
-            static constexpr std::size_t offset     = (Workspace::byte_count + MG::Workspace::alignment - 1) / MG::Workspace::alignment * MG::Workspace::alignment;
+            static constexpr std::size_t offset     = cuda::round_up(Workspace::byte_count, MG::Workspace::alignment);
             static constexpr std::size_t byte_count = offset + MG::Workspace::byte_count;
 
             Workspace krylov;
@@ -90,10 +92,10 @@ namespace pyro {
             return *host.data();
         }
 
-        using Vector                     = Field<Domain, FP32, site, Storage::Linear, NoGhost>;
-        static constexpr unsigned count  = ControlVolume<Vector>::count;
-        static constexpr unsigned blocks = (count + threads - 1) / threads;
-        using Reduce                     = TransformReduce<count, threads, block_limit>;
+        using Vector                    = Field<Domain, FP32, site, Storage::Linear, NoGhost>;
+        static constexpr unsigned count = ControlVolume<Vector>::count;
+        static constexpr auto config    = cuda::distribute<threads>(count);
+        using Reduce                    = TransformReduce<count, threads, block_limit>;
 
         struct alignas(16) State {
             Report report;
@@ -417,8 +419,8 @@ namespace pyro {
             } else limit = budget.iterations;
 
             const auto readback = [&](std::size_t bytes) {
-                const auto error = cudaMemcpyAsync(host, &work.state->report, bytes, cudaMemcpyDeviceToHost, stream.get());
-                if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+                const auto source = cuda::std::as_bytes(cuda::std::span{&work.state->report, 1}).first(bytes);
+                cuda::copy_bytes(stream, source, cuda::std::span{host, 1}, {.src_access_order = cuda::source_access_order::stream});
                 stream.sync();
             };
 
@@ -429,7 +431,7 @@ namespace pyro {
                     else Reduce::template apply<restart>(init, work.state, work.scratch, stream, nullptr);
                     if constexpr (projected && !multigrid) {
                         Reduce::template apply<restart>(PreconditionedProducts<true, true, true, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
-                        detail::krylov_direction<count, true, true, true><<<blocks, threads, 0, stream.get()>>>(work.direction, z, work.state);
+                        cuda::launch(stream, config, detail::krylov_direction<count, true, true, true, State>, work.direction, z, work.state);
                     }
                 };
 
@@ -466,7 +468,7 @@ namespace pyro {
                         } else system.apply_preconditioner(residual, correction, storage.multigrid, stream, enabled);
                         const auto direction = [&]<bool reset>() {
                             Reduce::template apply<false>(PreconditionedProducts<reset, projected, fused, Precondition>{work, precondition}, work.state, work.scratch, stream, enabled);
-                            detail::krylov_direction<count, projected, reset, false><<<blocks, threads, 0, stream.get()>>>(work.direction, z, work.state);
+                            cuda::launch(stream, config, detail::krylov_direction<count, projected, reset, false, State>, work.direction, z, work.state);
                         };
                         if (i == 0 || restart) direction.template operator()<true>();
                         else direction.template operator()<false>();
@@ -477,7 +479,7 @@ namespace pyro {
                     if constexpr (!multigrid) {
                         if constexpr (projected) Reduce::template apply<true>(PreconditionedProducts<false, true, true, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
                         if (i + 1 < limit && (!budget.restart_interval || (i + 1) % budget.restart_interval != 0)) {
-                            detail::krylov_direction<count, projected, false, false><<<blocks, threads, 0, stream.get()>>>(work.direction, z, work.state);
+                            cuda::launch(stream, config, detail::krylov_direction<count, projected, false, false, State>, work.direction, z, work.state);
                         }
                     }
                 }
@@ -495,7 +497,7 @@ namespace pyro {
         requires (std::same_as<T, float> || std::same_as<T, double>)
     struct Krylov<Domain, T, threads, block_limit, site>::Workspace {
         static constexpr std::size_t alignment     = alignof(State);
-        static constexpr std::size_t stride        = (count * sizeof(float) + alignment - 1) / alignment * alignment;
+        static constexpr std::size_t stride        = cuda::round_up(count * sizeof(float), alignment);
         static constexpr std::size_t scratch_bytes = std::max(Reduce::template byte_count<Statistics>, Reduce::template byte_count<ProjectedProducts>);
         static constexpr std::size_t byte_count    = 3 * stride + sizeof(State) + scratch_bytes;
 

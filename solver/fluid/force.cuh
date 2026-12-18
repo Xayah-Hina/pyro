@@ -4,6 +4,7 @@
 #include "source_region.cuh"
 #include "types.cuh"
 #include <concepts>
+#include <cuda/launch>
 #include <cuda/stream>
 #include <type_traits>
 
@@ -79,9 +80,9 @@ namespace pyro {
 
     namespace detail {
         template <Axis axis, typename Write, typename... Terms>
-        __global__ void apply_forces(Write target, IndexBox box, float dt, Terms... terms) {
+        __global__ void apply_forces(Block3D::Config config, Write target, IndexBox box, float dt, Terms... terms) {
             int3 index;
-            if (!source_index(box, index)) return;
+            if (!source_index(config, box, index)) return;
             auto v            = target.load(index);
             const auto update = [&]<typename Term>(const Term& term) {
                 const auto component = [&]<Axis a>(float& value) {
@@ -111,9 +112,7 @@ namespace pyro {
                 const auto box = detail::source_region<typename View::Lattice>(terms...);
                 const auto n   = box.extent;
                 if (n.x <= 0 || n.y <= 0 || n.z <= 0) return;
-                constexpr auto b  = Block3D<32, 4, 2>::threads;
-                const auto blocks = Block3D<32, 4, 2>::blocks(n);
-                detail::apply_forces<axis><<<blocks, b, 0, stream.get()>>>(field, box, dt, terms...);
+                cuda::launch(stream, Block3D::config(n), detail::apply_forces<axis, View, Terms...>, field, box, dt, terms...);
             };
             constexpr bool x = (Terms::template acts_on<Axis::X> || ...);
             constexpr bool y = (Terms::template acts_on<Axis::Y> || ...);

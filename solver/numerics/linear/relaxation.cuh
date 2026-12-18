@@ -4,6 +4,7 @@
 #include "solver/core/block.cuh"
 #include "solver/numerics/types.cuh"
 #include <concepts>
+#include <cuda/launch>
 #include <cuda/stream>
 #include <type_traits>
 
@@ -22,26 +23,23 @@ namespace pyro {
         };
 
         template <ColorMapping mapping, bool zero_center, bool zero_neighbors, typename Scheme, typename Op, typename Rhs, typename Read, typename Write, typename Inverse, typename Guard>
-        __global__ void relax_cells(Scheme scheme, Op op, Rhs rhs, Read src, Write dst, int color, Inverse inverse, Guard enabled) {
+        __global__ void relax_cells(Block3D::Config config, Scheme scheme, Op op, Rhs rhs, Read src, Write dst, int color, Inverse inverse, Guard enabled) {
             if constexpr (!std::is_null_pointer_v<Guard>)
                 if (!*enabled) return;
             constexpr auto n       = Op::Domain::resolution;
-            constexpr auto block   = Block3D<32, 4, 2>::threads;
+            constexpr auto block   = Block3D::threads;
             constexpr bool compact = !Scheme::jacobi && mapping == ColorMapping::CompactX;
-            int i                  = blockIdx.x * block.x + threadIdx.x;
-            const int j            = blockIdx.y * block.y + threadIdx.y;
-            const int k            = blockIdx.z * block.z + threadIdx.z;
+            int3 index             = cuda::gpu_thread.index_as<int>(cuda::grid, config);
             if constexpr (n.y % block.y != 0)
-                if (j >= n.y) return;
+                if (index.y >= n.y) return;
             if constexpr (n.z % block.z != 0)
-                if (k >= n.z) return;
-            if constexpr (compact) i = 2 * i + ((j ^ k ^ color) & 1);
+                if (index.z >= n.z) return;
+            if constexpr (compact) index.x = 2 * index.x + ((index.y ^ index.z ^ color) & 1);
             if constexpr (n.x % (block.x * (compact ? 2 : 1)) != 0)
-                if (i >= n.x) return;
+                if (index.x >= n.x) return;
             if constexpr (!Scheme::jacobi && !compact)
-                if (((i ^ j ^ k) & 1) != color) return;
+                if (((index.x ^ index.y ^ index.z) & 1) != color) return;
 
-            const int3 index{i, j, k};
             float center = 0.f;
             if constexpr (!zero_center) center = src.load(index);
             float correction;
@@ -75,13 +73,12 @@ namespace pyro {
             requires (jacobi || (std::same_as<typename Read::FieldType, typename Write::FieldType>) ) && (std::is_null_pointer_v<Inverse> || (!zero && detail::RelaxationInput<Inverse, Op>) )
         void sweep(const Op& op, Rhs rhs, Read src, Write dst, cuda::stream_ref stream, Inverse inverse, Guard enabled) const {
             constexpr auto n      = Op::Domain::resolution;
-            constexpr auto block  = Block3D<32, 4, 2>::threads;
             constexpr auto layout = jacobi ? ColorMapping::FullGrid : mapping;
-            constexpr int width   = layout == ColorMapping::CompactX ? (n.x + 1) / 2 : n.x;
-            constexpr auto blocks = Block3D<32, 4, 2>::blocks({width, n.y, n.z});
+            constexpr int width   = layout == ColorMapping::CompactX ? cuda::ceil_div(n.x, 2) : n.x;
+            constexpr auto config = Block3D::config({width, n.y, n.z});
             constexpr int first   = order == SweepOrder::RedBlack ? 0 : 1;
-            detail::relax_cells<layout, zero, zero><<<blocks, block, 0, stream.get()>>>(*this, op, rhs, src, dst, first, inverse, enabled);
-            if constexpr (!jacobi) detail::relax_cells<layout, zero, false><<<blocks, block, 0, stream.get()>>>(*this, op, rhs, src, dst, 1 - first, inverse, enabled);
+            cuda::launch(stream, config, detail::relax_cells<layout, zero, zero, Relaxation, Op, Rhs, Read, Write, Inverse, Guard>, *this, op, rhs, src, dst, first, inverse, enabled);
+            if constexpr (!jacobi) cuda::launch(stream, config, detail::relax_cells<layout, zero, false, Relaxation, Op, Rhs, Read, Write, Inverse, Guard>, *this, op, rhs, src, dst, 1 - first, inverse, enabled);
         }
 
         template <typename Op, detail::RelaxationInput<Op> Rhs, typename Slots, detail::RelaxationInput<Op>... Inverse>

@@ -78,9 +78,9 @@ namespace pyro {
     };
 
     namespace detail {
-        __device__ inline bool source_index(IndexBox box, int3& index) {
-            const auto p = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(p, box.extent)) return false;
+        __device__ inline bool source_index(const Block3D::Config& config, IndexBox box, int3& index) {
+            const int3 p = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(p, box.extent)) return false;
             index = box.global_index(p);
             return true;
         }

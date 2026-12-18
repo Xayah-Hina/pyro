@@ -3,6 +3,7 @@
 #include "types.cuh"
 #include <cstddef>
 #include <cuda/buffer>
+#include <cuda/cmath>
 #include <cuda/memory_pool>
 #include <cuda/stream>
 #include <cuda_fp16.h>
@@ -88,7 +89,7 @@ namespace pyro {
         static constexpr int3 extent{nx, ny, nz};
         static constexpr int group_size            = alignment == 0 ? 1 : alignment / static_cast<int>(sizeof(typename Format::Element));
         static constexpr int stride_x              = 1;
-        static constexpr int stride_y              = ((nx + group_size - 1) / group_size) * group_size;
+        static constexpr int stride_y              = cuda::round_up(nx, group_size);
         static constexpr int stride_z              = stride_y * ny;
         static constexpr int prefix                = (group_size - anchor_x % group_size) % group_size;
         static constexpr std::size_t element_count = static_cast<std::size_t>(stride_z) * nz + prefix;
@@ -97,7 +98,7 @@ namespace pyro {
         using ReadView  = LinearView<Format, stride_y, stride_z, false>;
         using WriteView = LinearView<Format, stride_y, stride_z, true>;
 
-        cuda::buffer<typename Format::Element, cuda::mr::device_accessible> buffer;
+        cuda::device_buffer<typename Format::Element> buffer;
 
         Linear(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : buffer(cuda::make_buffer<typename Format::Element>(stream, pool.as_ref(), element_count, cuda::no_init)) {}

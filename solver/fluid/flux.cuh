@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
+#include <cuda/cmath>
 #include <cuda/std/array>
 #include <cuda/std/limits>
 #include <cuda/stream>
@@ -30,7 +31,7 @@ namespace pyro {
             ++Geometry::component(dims);
             return dims;
         }();
-        static constexpr std::size_t bytes = (sizeof(float) * shape.x * shape.y * shape.z + 15) / 16 * 16;
+        static constexpr std::size_t bytes = cuda::round_up(sizeof(float) * shape.x * shape.y * shape.z, 16);
 
         __device__ static int offset(int3 p) { return p.x + shape.x * (p.y + shape.y * p.z); }
 

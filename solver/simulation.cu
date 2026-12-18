@@ -1,22 +1,33 @@
-#include "initialization.cuh"
 #include "simulation.cuh"
 #include "solver/fluid/buoyancy.cuh"
 #include "solver/fluid/confinement.cuh"
 #include "solver/fluid/diffusion.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/source.cuh"
+#include "solver/fluid/source_region.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/vector_field.cuh"
 #include "solver/numerics/linear/solve_control.cuh"
 #include "specializations.cuh"
 #include "step.cuh"
 #include "time_step.cuh"
 #include <algorithm>
-#include <cstring>
+#include <array>
+#include <bit>
+#include <concepts>
+#include <cuda/buffer>
+#include <cuda/memory_pool>
+#include <cuda/std/array>
+#include <cuda/std/bit>
+#include <cuda/stream>
 #include <deque>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace pyro {
     namespace {
@@ -57,12 +68,25 @@ namespace pyro {
                 name);
         }
 
+        template <typename Value, typename Region>
+        struct RegionalValue {
+            Value value;
+            Region region;
+
+            __device__ Value operator()(float3 position) const {
+                const float weight = region(position);
+                auto channels      = cuda::std::bit_cast<cuda::std::array<float, sizeof(Value) / sizeof(float)>>(value);
+                for (auto& channel : channels) channel *= weight;
+                return cuda::std::bit_cast<Value>(channels);
+            }
+        };
+
         template <typename Advance>
         struct SimulationState {
+        private:
             static constexpr bool multi = Advance::multi;
             static constexpr bool mac   = Advance::mac;
             using Cell                  = Field<typename Advance::Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
-            using DriveField            = std::conditional_t<mac, VectorField<typename Advance::Domain, FP32, VectorLayout::Cell, Storage::Linear, NoGhost>, typename Advance::Velocity>;
 
             const SimulationConfig& config;
             cuda::device_memory_pool pool{cuda::device_ref{0}};
@@ -71,53 +95,83 @@ namespace pyro {
             std::deque<typename compiled::Fields<Advance>::Storage> fields;
             std::optional<Cell> expansion;
             std::optional<VectorField<typename Advance::Domain, FP32, VectorLayout::MAC, Storage::Linear, NoGhost>> coefficients;
-            std::deque<DriveField> drive_fields;
-            Initialization<Cell> initialization{config.geometry, stream, pool};
             std::variant<std::monostate, TimeStep<typename Advance::Faces, false>, TimeStep<typename Advance::Faces, true>> clock;
-            const AdaptiveStep* limits                                                             = std::get_if<AdaptiveStep>(&config.time.step);
-            const bool animated_boundary                                                           = std::any_of(config.domain.boundaries.begin(), config.domain.boundaries.end(), [](const auto& face) { return !face.value.keys.empty(); });
-            BoundaryValues<float> initial_boundary                                                 = boundary(0.);
-            decltype(cuda::make_pinned_buffer<ExecutionStatus>(stream, 1, cuda::no_init)) readback = cuda::make_pinned_buffer<ExecutionStatus>(stream, 1, cuda::no_init);
+            const AdaptiveStep* limits                   = std::get_if<AdaptiveStep>(&config.time.step);
+            const bool animated_boundary                 = std::any_of(config.domain.boundaries.begin(), config.domain.boundaries.end(), [](const auto& face) { return !face.value.keys.empty(); });
+            const BoundaryValues<float> initial_boundary = boundary(0.);
+            decltype(cuda::make_pinned_buffer<ExecutionStatus>(stream)) readback{cuda::make_pinned_buffer<ExecutionStatus>(stream, Advance::fixed ? 1 : 0, ExecutionStatus{})};
             Advance step;
-            Simulation simulation{stream.get(), {}, config.domain.geometry, config.velocity.layout, config.time.stop, state.current};
+
+        public:
+            Simulation simulation;
 
             SimulationState(const SimulationConfig& cfg, const cudaUUID_t& uuid, const FlowConditions& flow)
                 : config(cfg),
-                  step(state, flow, cfg.velocity.prediction, stream, pool) {
-                *readback.data() = {};
-                std::memcpy(simulation.uuid.data(), uuid.bytes, simulation.uuid.size());
-                if constexpr (mac) initialization.apply(state.face[0], cfg.velocity.initial);
-                else initialization.apply(state.cell[0], cfg.velocity.initial);
+                  step(state, flow, cfg.velocity.prediction, stream, pool),
+                  simulation(stream, uuid, cfg, state.current) {
+                initialize(step.velocity.at(state.current), cfg.velocity.initial);
 
-                create_fields();
                 configure_velocity();
                 configure_pressure();
-                for (unsigned id = 0; id < fields.size(); ++id) std::visit([&](auto& field) { configure_field(id, field); }, fields[id]);
+                create_fields();
                 configure_forces();
-                if (limits) {
-                    if constexpr (compiled::Velocity<Advance>::momentum.empty()) clock.template emplace<1>(stream, pool);
-                    else if constexpr (compiled::Velocity<Advance>::characteristic.empty()) clock.template emplace<2>(stream, pool);
-                    else if (std::holds_alternative<MomentumConfig>(cfg.velocity.transport)) clock.template emplace<2>(stream, pool);
-                    else clock.template emplace<1>(stream, pool);
-                }
                 step.prepare();
+
                 if (const auto* rate = std::get_if<float>(&cfg.pressure.expansion)) start(*rate);
                 else if (const auto* samples = std::get_if<std::vector<float>>(&cfg.pressure.expansion)) {
-                    initialization.apply(expansion.emplace(stream, pool), *samples);
+                    expansion.emplace(stream, pool).upload(*samples, stream);
                     start(expansion->read_view());
                 } else start(nullptr);
-                simulation.check = [this] {
-                    stream.sync();
-                    readback.data()->raise();
-                };
+            }
+
+        private:
+            template <Shape shape, Falloff falloff>
+            auto region(unsigned id, double time) const {
+                const auto& g     = config.geometry[id];
+                const auto center = vector3(g.center.at(time));
+                const auto radii  = vector3(g.radii.at(time));
+                const float width = g.width.at(time);
+                if constexpr (shape == Shape::Sphere) return Sphere<falloff>{center, radii.x, width};
+                else if constexpr (shape == Shape::Box) return Box<falloff>{center, radii, width};
+                else if constexpr (shape == Shape::CylinderX) return Cylinder<falloff, Axis::X>{center, radii.y, radii.x, width};
+                else if constexpr (shape == Shape::CylinderY) return Cylinder<falloff, Axis::Y>{center, radii.x, radii.y, width};
+                else if constexpr (shape == Shape::CylinderZ) return Cylinder<falloff, Axis::Z>{center, radii.x, radii.z, width};
+            }
+
+            template <typename F>
+            void initialize(F& dst, const InitialConfig& initial) {
+                const auto value = [&]<std::size_t... i>(std::index_sequence<i...>) { return typename F::Value{initial.value[i]...}; }(std::make_index_sequence<field_channels<F>>{});
+                if (!initial.geometry || initial.value == std::array<float, 4>{}) {
+                    dst.fill(value, stream);
+                    return;
+                }
+
+                static constexpr std::array shapes{Shape::Sphere, Shape::Box, Shape::CylinderX, Shape::CylinderY, Shape::CylinderZ};
+                static constexpr std::array falloffs{Falloff::Hard, Falloff::Linear, Falloff::Smoothstep};
+                const auto& g = config.geometry[*initial.geometry];
+                select(
+                    shapes, g.shape,
+                    [&]<std::size_t i> {
+                        select(
+                            falloffs, g.falloff,
+                            [&]<std::size_t j> {
+                                const auto mask = region<shapes[i], falloffs[j]>(*initial.geometry, 0.);
+                                dst.generate(RegionalValue{value, mask}, stream);
+                            },
+                            "initial falloff");
+                    },
+                    "initial shape");
             }
 
             template <typename Target>
             void start(Target target) {
-                if (config.pressure.initial_projection) step.project_initial(*config.pressure.initial_projection, initial_boundary, target);
-                else if constexpr (mac) step.pressure.projection.boundary.prepare_faces(state.face[0].write_view(), initial_boundary, stream);
-                else step.pressure.projection.template reconstruct_faces<detail::Defect::Reconstruct>(state.cell[0].read_view(), state.face[0].write_view(), initial_boundary, stream, nullptr);
+                step.initialize_velocity(config.pressure.project_initial, initial_boundary, target);
                 simulation.advance = [this, target](Duration duration) { advance(duration, target); };
+                simulation.check   = [this] {
+                    stream.sync();
+                    if constexpr (Advance::fixed) readback.data()->raise();
+                    else step.execution.failure.raise();
+                };
             }
 
             template <typename Target>
@@ -135,7 +189,7 @@ namespace pyro {
                     step.template advance<submission>(StepTime{simulation.time, dt}, values, target);
                     simulation.time = last ? end : simulation.time + dt;
                 }
-                step.execution.copy_status_async(*readback.data());
+                if constexpr (Advance::fixed) step.execution.copy_status_async(*readback.data());
                 simulation.step = step.execution.submitted;
             }
 
@@ -149,8 +203,8 @@ namespace pyro {
                     rate       = std::max(rate, entry.explicit_rate(simulation.time));
                 }
                 const auto faces = state.face[state.current].read_view();
-                if (clock.index() == 2) return std::get<2>(clock).adaptive(faces, rates, remaining);
-                return std::get<1>(clock).adaptive(faces, rates, remaining);
+                if (auto* momentum = std::get_if<TimeStep<typename Advance::Faces, true>>(&clock)) return momentum->adaptive(faces, rates, remaining);
+                return std::get<TimeStep<typename Advance::Faces, false>>(clock).adaptive(faces, rates, remaining);
             }
 
             BoundaryValues<float> boundary(double at) const {
@@ -188,9 +242,9 @@ namespace pyro {
                             else {
                                 auto& beta       = coefficients.emplace(stream, pool);
                                 const auto& data = std::get<FaceCoefficients>(cfg.coefficient);
-                                initialization.apply(beta.x, data[0]);
-                                initialization.apply(beta.y, data[1]);
-                                initialization.apply(beta.z, data[2]);
+                                beta.x.upload(data[0], stream);
+                                beta.y.upload(data[1], stream);
+                                beta.z.upload(data[2], stream);
                                 return System(bc, beta.read_view());
                             }
                         }();
@@ -199,7 +253,6 @@ namespace pyro {
                     return true;
                 });
                 if (!found) throw std::runtime_error("No compiled pressure solver");
-                if (cfg.initial_projection.value_or(cfg.guess) == InitialGuess::Existing) initialization.apply(pressure.phi, cfg.potential);
             }
 
             void configure_velocity() {
@@ -219,6 +272,7 @@ namespace pyro {
                             velocity.template use_advection<Advection<t.method, t.filter, t.limiter, 2>, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, reuse>();
                             if constexpr (!mac)
                                 if (independent) velocity.template use_face_advection<Advection<t.method, t.filter, t.limiter, 2>, Trajectory<typename Advance::Domain, t.trace, t.segments>, t.velocity_filter, reuse>();
+                            if (limits) clock.template emplace<TimeStep<typename Advance::Faces, false>>(stream, pool);
                         },
                         "velocity transport");
                 } else {
@@ -228,6 +282,7 @@ namespace pyro {
                             static constexpr auto t = compiled::Velocity<Advance>::momentum[i];
                             using Op                = Momentum<t.reconstruction, t.form, t.slope, FluxStorage::Recomputed>;
                             velocity.template use_momentum<Op>();
+                            if (limits) clock.template emplace<TimeStep<typename Advance::Faces, true>>(stream, pool);
                         },
                         "momentum transport");
                 }
@@ -266,25 +321,19 @@ namespace pyro {
                 for (const auto& drive : config.drives) {
                     const auto& g = config.geometry[drive.geometry];
                     select(
-                        compiled::Velocity<Advance>::drives, compiled::Drive{g.shape, g.falloff, drive.mode, drive.samples.has_value()},
+                        compiled::Velocity<Advance>::drives, compiled::Drive{g.shape, g.falloff, drive.mode},
                         [&]<std::size_t i> {
                             constexpr auto spec = compiled::Velocity<Advance>::drives[i];
-                            auto mask           = initialization.template region<spec.shape, spec.falloff>(drive.geometry, 0.);
-                            std::conditional_t<spec.discrete, typename DriveField::ReadView, float3> input{};
-                            if constexpr (spec.discrete) {
-                                auto& data = drive_fields.emplace_back(stream, pool);
-                                initialization.apply(data, *drive.samples);
-                                input = data.read_view();
-                            } else input = vector3(drive.value.at(0.));
+                            auto mask           = region<spec.shape, spec.falloff>(drive.geometry, 0.);
                             if (drive.phase != Phase::Final && spec.mode == VelocityMode::Set) throw std::runtime_error("Set velocity requires final phase");
                             const bool animated = !drive.value.keys.empty() || !drive.rate.keys.empty() || !g.center.keys.empty() || !g.radii.keys.empty() || !g.width.keys.empty();
-                            VelocitySource<spec.mode, decltype(input), decltype(mask)> term{input, mask, drive.rate.at(0.)};
-                            forces.template add_drive<spec.mode>(drive.phase, term, [&init = initialization, &drive, animated](auto& term, double t) {
+                            VelocitySource<spec.mode, float3, decltype(mask)> term{vector3(drive.value.at(0.)), mask, drive.rate.at(0.)};
+                            forces.template add_drive<spec.mode>(drive.phase, term, [this, &drive, animated](auto& term, double t) {
                                 if (!animated) return;
                                 constexpr auto s = compiled::Velocity<Advance>::drives[i];
-                                if constexpr (!s.discrete) term.value = vector3(drive.value.at(t));
-                                if constexpr (s.shape != Shape::Mask) term.mask = init.template region<s.shape, s.falloff>(drive.geometry, t);
-                                term.rate = drive.rate.at(t);
+                                term.value       = vector3(drive.value.at(t));
+                                term.mask        = region<s.shape, s.falloff>(drive.geometry, t);
+                                term.rate        = drive.rate.at(t);
                             });
                         },
                         "velocity drive");
@@ -292,7 +341,8 @@ namespace pyro {
             }
 
             void create_fields() {
-                for (const auto& cfg : config.fields) {
+                for (unsigned id = 0; id < config.fields.size(); ++id) {
+                    const auto& cfg   = config.fields[id];
                     const auto* trace = std::get_if<CharacteristicConfig>(&cfg.transport);
                     const auto* flux  = std::get_if<FluxConfig>(&cfg.transport);
                     const bool found  = match(std::type_identity<typename compiled::Fields<Advance>::Storage>{}, [&]<typename Candidate> {
@@ -303,31 +353,13 @@ namespace pyro {
                         if (trace && !supports(compiled::Transport<Advance, Slots>::characteristic, *trace)) return false;
                         if (flux && !supports(compiled::Transport<Advance, Slots>::flux, *flux)) return false;
                         if (cfg.diffusion && !supports(compiled::Transport<Advance, Slots>::diffusion, cfg.diffusion->scheme)) return false;
-                        fields.emplace_back(std::in_place_type<FieldState<Slots>>, multi, stream, pool);
+                        auto& field = std::get<Candidate>(fields.emplace_back(std::in_place_type<Candidate>, multi, stream, pool));
+                        initialize(field.fields[state.current], cfg.initial);
+                        configure_field(id, field);
                         return true;
                     });
                     if (!found) throw std::runtime_error("No compiled field configuration for " + cfg.name);
                 }
-
-                enum struct Visit { Pending, Initializing, Ready };
-                std::vector<Visit> status(fields.size());
-                const auto initialize_field = [&](auto& self, unsigned id) -> void {
-                    if (status[id] == Visit::Ready) return;
-                    if (status[id] == Visit::Initializing) throw std::runtime_error("Cyclic initial field reference: " + config.fields[id].name);
-                    status[id]          = Visit::Initializing;
-                    const auto& initial = config.fields[id].initial;
-                    if (const auto* other = std::get_if<unsigned>(&initial)) {
-                        self(self, *other);
-                        std::visit(
-                            [this]<typename Dst, typename Src>(FieldState<Dst>& dst, const FieldState<Src>& src) {
-                                if constexpr (Src::Field::location == Dst::Field::location && field_channels<typename Src::Field> == field_channels<typename Dst::Field>) ControlVolume<typename Dst::Field>::template launch<detail::CopyField>(stream, src.fields[0].read_view(), dst.fields[0].write_view());
-                                else throw std::runtime_error("Initial field requires matching location and channel count");
-                            },
-                            fields[id], fields[*other]);
-                    } else std::visit([&](auto& field) { initialization.apply(field.fields[0], initial); }, fields[id]);
-                    status[id] = Visit::Ready;
-                };
-                for (unsigned i = 0; i < fields.size(); ++i) initialize_field(initialize_field, i);
             }
 
             template <std::size_t i, typename Slots>
@@ -416,16 +448,16 @@ namespace pyro {
                         compiled::Transport<Advance, Slots>::sources, compiled::Source{g.shape, g.falloff, source.mode},
                         [&]<std::size_t i> {
                             constexpr auto spec = compiled::Transport<Advance, Slots>::sources[i];
-                            auto mask           = initialization.template region<spec.shape, spec.falloff>(source.geometry, 0.);
+                            auto mask           = region<spec.shape, spec.falloff>(source.geometry, 0.);
                             const ScalarSource<spec.mode, decltype(mask), float> initial{mask, source.value.at(0.), source.rate.at(0.)};
                             const bool animated = !source.value.keys.empty() || !source.rate.keys.empty() || !g.center.keys.empty() || !g.radii.keys.empty() || !g.width.keys.empty();
-                            const auto term     = [&init = initialization, &source, initial, animated](double t) {
+                            const auto term     = [this, &source, initial, animated](double t) {
                                 if (!animated) return initial;
                                 constexpr auto s = compiled::Transport<Advance, Slots>::sources[i];
                                 auto value       = initial;
-                                if constexpr (s.shape != Shape::Mask) value.mask = init.template region<s.shape, s.falloff>(source.geometry, t);
-                                value.value = source.value.at(t);
-                                value.rate  = source.rate.at(t);
+                                value.mask       = region<s.shape, s.falloff>(source.geometry, t);
+                                value.value      = source.value.at(t);
+                                value.rate       = source.rate.at(t);
                                 return value;
                             };
                             if (source.phase == Phase::Stage) {
@@ -445,6 +477,14 @@ namespace pyro {
             }
         };
     }
+
+    Simulation::Simulation(cuda::stream_ref stream, const cudaUUID_t& uuid, const SimulationConfig& config, const int& current)
+        : stream(stream),
+          uuid(std::bit_cast<std::array<unsigned char, 16>>(uuid)),
+          domain(config.domain.geometry),
+          layout(config.velocity.layout),
+          stop(config.time.stop),
+          current(current) {}
 
     void Simulation::run(const SimulationConfig& config, const std::function<void(Simulation&)>& execute) {
         const auto device = cudaSetDevice(0);

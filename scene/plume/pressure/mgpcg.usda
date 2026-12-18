@@ -22,7 +22,6 @@ over "World" (
             custom token pyro:expansion = "none"
 
             custom bool pyro:project_initial = true
-            custom token pyro:first_guess = "zero"
             custom token pyro:initial_guess = "existing"
 
             custom token pyro:control = "fixed"

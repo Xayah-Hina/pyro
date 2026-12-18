@@ -35,7 +35,7 @@ def Xform "World"
             custom token pyro:layout = "mac"
             custom token pyro:precision = "fp32"
             custom token pyro:storage = "linear"
-            custom token pyro:initial = "zero"
+            custom float3 pyro:initial_value = (0, 0, 0)
             custom token pyro:transport = "characteristic"
             custom int pyro:segments = 1
             custom token pyro:sampling = "software"
@@ -64,7 +64,7 @@ def Xform "World"
                 custom int pyro:channels = 1
                 custom token pyro:precision = "fp32"
                 custom token pyro:storage = "linear"
-                custom token pyro:initial = "zero"
+                custom float pyro:initial_value = 0
                 custom token pyro:transport = "characteristic"
                 custom int pyro:segments = 1
                 custom token pyro:sampling = "software"
@@ -95,7 +95,7 @@ def Xform "World"
                 custom int pyro:channels = 1
                 custom token pyro:precision = "fp32"
                 custom token pyro:storage = "linear"
-                custom token pyro:initial = "zero"
+                custom float pyro:initial_value = 0
                 custom token pyro:transport = "characteristic"
                 custom int pyro:segments = 1
                 custom token pyro:sampling = "software"

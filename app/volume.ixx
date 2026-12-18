@@ -33,7 +33,7 @@ export namespace pyro::app {
             release.end();
             const std::unique_ptr<void, decltype(&CloseHandle)> memory(device.logical.getMemoryWin32HandleKHR({.memory = *density.memory, .handleType = Image::handle_type}), CloseHandle);
             const std::unique_ptr<void, decltype(&CloseHandle)> semaphore(device.logical.getSemaphoreWin32HandleKHR({.semaphore = *timeline, .handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32}), CloseHandle);
-            cuda.bind(memory.get(), semaphore.get(), density.bytes, simulation.domain.resolution, source[simulation.current], channel, profile);
+            cuda.bind(memory.get(), semaphore.get(), density.bytes, simulation.domain.resolution, source[simulation.current], channel, simulation.stream.device(), profile);
         }
 
         void publish() {

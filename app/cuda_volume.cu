@@ -1,6 +1,7 @@
 #include "cuda_volume.cuh"
 #include "solver/core/block.cuh"
 #include "solver/numerics/transfer.cuh"
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <stdexcept>
@@ -12,9 +13,9 @@ namespace pyro::app {
         }
 
         template <Location site, typename Format, bool array>
-        __global__ void convert_volume(FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
-            const int3 p = Block3D<32, 4, 2>::index();
-            if (p.x >= extent.x || p.y >= extent.y || p.z >= extent.z) return;
+        __global__ void convert_volume(Block3D::Config config, FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
+            const int3 p = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(p, extent)) return;
             const float value = Transfer<2>::stencil<site, Location::Cell>(p, [&](int3 q) {
                 const int3 local{field.lower.x + q.x, field.lower.y + q.y, field.lower.z + q.z};
                 if constexpr (array) {
@@ -31,21 +32,19 @@ namespace pyro::app {
         }
 
         template <Location site, typename Format, bool array>
-        void launch(cudaStream_t stream, FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
-            convert_volume<site, Format, array><<<Block3D<32, 4, 2>::blocks(extent), Block3D<32, 4, 2>::threads, 0, stream>>>(field, output, extent, channel);
+        void launch(cuda::stream_ref stream, FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
+            cuda::launch(stream, Block3D::config(extent), convert_volume<site, Format, array>, field, output, extent, channel);
         }
     }
 
     CudaVolume::~CudaVolume() {
-        if (end) cudaEventDestroy(end);
-        if (begin) cudaEventDestroy(begin);
         if (surface) cudaDestroySurfaceObject(surface);
         if (image) cudaFreeMipmappedArray(image);
         if (semaphore) cudaDestroyExternalSemaphore(semaphore);
         if (memory) cudaDestroyExternalMemory(memory);
     }
 
-    void CudaVolume::bind(void* memory_handle, void* semaphore_handle, std::uint64_t bytes, std::array<int, 3> resolution, FieldView source, unsigned channel, bool profile) {
+    void CudaVolume::bind(void* memory_handle, void* semaphore_handle, std::uint64_t bytes, std::array<int, 3> resolution, FieldView source, unsigned channel, cuda::device_ref gpu, bool profile) {
         this->channel     = channel;
         const auto select = [&]<typename Format, bool array>() {
             static constexpr auto kernels = []<std::size_t... i>(std::index_sequence<i...>) { return std::array{&launch<static_cast<Location>(i), Format, array>...}; }(std::make_index_sequence<8>{});
@@ -61,8 +60,8 @@ namespace pyro::app {
         else bind_format.template operator()<FP16, FP16x2, FP16x4>();
         extent = {resolution[0], resolution[1], resolution[2]};
         if (profile) {
-            check(cudaEventCreate(&begin));
-            check(cudaEventCreate(&end));
+            begin = cuda::timed_event{gpu};
+            end   = cuda::timed_event{gpu};
         }
         cudaExternalMemoryHandleDesc allocation{};
         allocation.type                = cudaExternalMemoryHandleTypeOpaqueWin32;
@@ -87,22 +86,17 @@ namespace pyro::app {
         check(cudaCreateSurfaceObject(&surface, &view));
     }
 
-    void CudaVolume::publish(cudaStream_t stream, FieldView field, std::uint64_t released) const {
+    void CudaVolume::publish(cuda::stream_ref stream, FieldView field, std::uint64_t released) const {
         cudaExternalSemaphoreWaitParams wait{};
         wait.params.fence.value = released;
-        check(cudaWaitExternalSemaphoresAsync(&semaphore, &wait, 1, stream));
-        if (begin) check(cudaEventRecord(begin, stream));
+        check(cudaWaitExternalSemaphoresAsync(&semaphore, &wait, 1, stream.get()));
+        if (begin) begin.record(stream);
         convert(stream, field, surface, extent, channel);
-        check(cudaGetLastError());
-        if (end) check(cudaEventRecord(end, stream));
+        if (end) end.record(stream);
         cudaExternalSemaphoreSignalParams signal{};
         signal.params.fence.value = released + 1;
-        check(cudaSignalExternalSemaphoresAsync(&semaphore, &signal, 1, stream));
+        check(cudaSignalExternalSemaphoresAsync(&semaphore, &signal, 1, stream.get()));
     }
 
-    float CudaVolume::elapsed() const {
-        float ms;
-        check(cudaEventElapsedTime(&ms, begin, end));
-        return ms;
-    }
+    float CudaVolume::elapsed() const { return static_cast<float>((end - begin).count()) * 1.e-6f; }
 }

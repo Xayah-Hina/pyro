@@ -3,6 +3,7 @@
 #include "solver/core/block.cuh"
 #include "solver/grid/boundary.cuh"
 #include <concepts>
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/stream>
 #include <type_traits>
@@ -32,12 +33,12 @@ namespace pyro {
         enum struct PoissonPass : unsigned char { Apply, Diagonal, InverseDiagonal, Rhs, Residual };
 
         template <PoissonPass pass, typename Op, typename Guard, typename Write, typename Read, typename... Extra>
-        __global__ void poisson_field(Op op, Guard enabled, Write dst, Read src, Extra... extra) {
+        __global__ void poisson_field(Block3D::Config config, Op op, Guard enabled, Write dst, Read src, Extra... extra) {
             if constexpr (!std::is_null_pointer_v<Guard>)
                 if (!*enabled) return;
             constexpr auto n = Op::Domain::resolution;
-            const int3 index = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, n)) return;
+            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, n)) return;
             if constexpr (pass == PoissonPass::Apply) dst.store(index, op.apply(src, index));
             if constexpr (pass == PoissonPass::Diagonal) dst.store(index, op.diagonal(index));
             if constexpr (pass == PoissonPass::InverseDiagonal) dst.store(index, 1.f / op.diagonal(index));
@@ -237,10 +238,8 @@ namespace pyro {
 
         template <detail::PoissonPass pass, typename... Args>
         void launch(cuda::stream_ref stream, Args... args) const {
-            constexpr auto n      = Domain::resolution;
-            constexpr auto block  = Block3D<32, 4, 2>::threads;
-            constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
-            detail::poisson_field<pass><<<blocks, block, 0, stream.get()>>>(*this, args...);
+            constexpr auto config = Block3D::config(Domain::resolution);
+            cuda::launch(stream, config, detail::poisson_field<pass, PoissonOperator, Args...>, *this, args...);
         }
     };
 }

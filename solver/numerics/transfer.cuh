@@ -4,6 +4,7 @@
 #include "solver/grid/field.cuh"
 #include "solver/grid/vector_field.cuh"
 #include <concepts>
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda/stream>
@@ -13,11 +14,11 @@
 namespace pyro {
     namespace detail {
         template <typename Scheme, Axis axis, typename Read, typename Write, typename... BC>
-        __global__ void transfer_field(Read src, Write dst, BC... bc) {
+        __global__ void transfer_field(Block3D::Config config, Read src, Write dst, BC... bc) {
             constexpr auto n    = Write::Lattice::active_box.extent;
             constexpr auto site = Write::Lattice::location;
-            const int3 index    = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, n)) return;
+            const int3 index    = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, n)) return;
             if constexpr (std::same_as<typename Read::FieldType::Value, typename Write::FieldType::Value>) dst.store(index, Scheme::template at<site>(src, index, bc...));
             else dst.store(index, Scheme::template component<axis, site>(src, index, bc...));
         }
@@ -54,10 +55,8 @@ namespace pyro {
             requires detail::SameGrid<Read, Write> && std::same_as<typename Read::FieldType::Value, typename Write::FieldType::Value>
         static void apply(Read src, Write dst, cuda::stream_ref stream, const BC&... bc) {
             const auto launch = [&]<Axis axis>(auto target) {
-                constexpr auto n      = decltype(target)::Lattice::active_box.extent;
-                constexpr auto block  = Block3D<32, 4, 2>::threads;
-                constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
-                detail::transfer_field<Transfer, axis><<<blocks, block, 0, stream.get()>>>(src, target, bc...);
+                constexpr auto config = Block3D::config(decltype(target)::Lattice::active_box.extent);
+                cuda::launch(stream, config, detail::transfer_field<Transfer, axis, Read, decltype(target), BC...>, src, target, bc...);
             };
             if constexpr (std::is_void_v<typename Write::Lattice>) {
                 launch.template operator()<Axis::X>(dst.x);

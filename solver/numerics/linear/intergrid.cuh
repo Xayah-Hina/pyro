@@ -3,6 +3,7 @@
 #include "poisson.cuh"
 #include "solver/core/block.cuh"
 #include "solver/numerics/types.cuh"
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/stream>
 #include <type_traits>
@@ -13,12 +14,12 @@ namespace pyro {
         concept AdjacentGrids = Fine::resolution.x == 2 * Coarse::resolution.x && Fine::resolution.y == 2 * Coarse::resolution.y && Fine::resolution.z == 2 * Coarse::resolution.z && Fine::spacing.x * 2 == Coarse::spacing.x && Fine::spacing.y * 2 == Coarse::spacing.y && Fine::spacing.z * 2 == Coarse::spacing.z && Fine::origin.x == Coarse::origin.x && Fine::origin.y == Coarse::origin.y && Fine::origin.z == Coarse::origin.z;
 
         template <bool restrict_to_coarse, typename Scheme, typename Read, typename Write, typename Add, typename Guard>
-        __global__ void intergrid_cells(Scheme transfer, Read src, Write dst, Add add, Guard enabled) {
+        __global__ void intergrid_cells(Block3D::Config config, Scheme transfer, Read src, Write dst, Add add, Guard enabled) {
             if constexpr (!std::is_null_pointer_v<Guard>)
                 if (!*enabled) return;
             constexpr auto n = Write::Lattice::active_box.extent;
-            const int3 index = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, n)) return;
+            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, n)) return;
             float value = transfer.template gather<restrict_to_coarse>(src, index);
             if constexpr (!std::is_null_pointer_v<Add>) value += add.load(index);
             dst.store(index, value);
@@ -90,10 +91,8 @@ namespace pyro {
 
         template <bool restrict_to_coarse, typename Read, typename Write, typename Add, typename Guard>
         void launch(Read src, Write dst, Add add, cuda::stream_ref stream, Guard enabled) const {
-            constexpr auto n      = Write::Lattice::active_box.extent;
-            constexpr auto block  = Block3D<32, 4, 2>::threads;
-            constexpr auto blocks = Block3D<32, 4, 2>::blocks(n);
-            detail::intergrid_cells<restrict_to_coarse><<<blocks, block, 0, stream.get()>>>(*this, src, dst, add, enabled);
+            constexpr auto config = Block3D::config(Write::Lattice::active_box.extent);
+            cuda::launch(stream, config, detail::intergrid_cells<restrict_to_coarse, Intergrid, Read, Write, Add, Guard>, *this, src, dst, add, enabled);
         }
     };
 }

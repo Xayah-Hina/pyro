@@ -37,7 +37,7 @@ namespace pyro {
         static constexpr bool isotropic    = spacing.x == spacing.y && spacing.y == spacing.z;
         static constexpr float cell_volume = spacing.x * spacing.y * spacing.z;
         static constexpr float3 inverse_spacing{1.f / spacing.x, 1.f / spacing.y, 1.f / spacing.z};
-        static constexpr float3 physical_extent{resolution.x * spacing.x, resolution.y * spacing.y, resolution.z * spacing.z};
+        static constexpr float3 physical_extent{resolution.x * spacing.x, resolution.y* spacing.y, resolution.z* spacing.z};
 
         template <Location site>
         static constexpr int location_bits = static_cast<int>(site);

@@ -87,6 +87,25 @@ namespace pyro {
 
         ReadView read_view() const noexcept { return {x.read_view(), y.read_view(), z.read_view()}; }
         WriteView write_view() noexcept { return {x.write_view(), y.write_view(), z.write_view()}; }
+
+        void fill(float3 value, cuda::stream_ref stream) {
+            if constexpr (collocated) generate([value] __device__(float3) { return value; }, stream);
+            else {
+                x.fill(value.x, stream);
+                y.fill(value.y, stream);
+                z.fill(value.z, stream);
+            }
+        }
+
+        template <typename Function>
+        void generate(Function function, cuda::stream_ref stream) {
+            if constexpr (collocated) detail::generate(write_view(), function, stream);
+            else {
+                x.generate([function] __device__(float3 p) { return function(p).x; }, stream);
+                y.generate([function] __device__(float3 p) { return function(p).y; }, stream);
+                z.generate([function] __device__(float3 p) { return function(p).z; }, stream);
+            }
+        }
     };
 
     template <typename GridType, typename DataFormat, VectorLayout arrangement, Storage kind, typename Layers>
@@ -140,6 +159,13 @@ namespace pyro {
 
         ReadView read_view() const noexcept { return {packed.read_view()}; }
         WriteView write_view() noexcept { return {packed.write_view()}; }
+
+        void fill(float3 value, cuda::stream_ref stream) { packed.fill({value.x, value.y, value.z, 0.f}, stream); }
+
+        template <typename Function>
+        void generate(Function function, cuda::stream_ref stream) {
+            detail::generate(write_view(), function, stream);
+        }
     };
 
     template <Axis axis, typename View>

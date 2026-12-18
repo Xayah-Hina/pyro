@@ -40,7 +40,7 @@ namespace pyro {
         }
     };
 
-    enum struct Shape { Sphere, Box, CylinderX, CylinderY, CylinderZ, Mask, Uniform };
+    enum struct Shape { Sphere, Box, CylinderX, CylinderY, CylinderZ };
     enum struct Phase { Stage, Final, After };
 
     struct DomainGeometry {
@@ -147,13 +147,12 @@ namespace pyro {
     struct PressureConfig {
         std::variant<std::monostate, float, FaceCoefficients> coefficient;
         PressureScheme scheme;
-        std::optional<InitialGuess> initial_projection;
+        bool project_initial{};
         InitialGuess guess;
         int iterations, restart;
         std::optional<ToleranceConfig> tolerance;
         int sweeps, coarse_steps;
         float omega;
-        std::vector<float> potential;
         std::variant<std::monostate, float, std::vector<float>> expansion;
     };
 
@@ -162,15 +161,12 @@ namespace pyro {
         Falloff falloff;
         Track<std::array<float, 3>> center, radii;
         Track<float> width;
-        std::vector<float> mask;
     };
 
-    struct GeometricInitial {
-        unsigned geometry;
-        std::array<float, 4> value;
+    struct InitialConfig {
+        std::array<float, 4> value{};
+        std::optional<unsigned> geometry;
     };
-
-    using InitialConfig = std::variant<std::array<float, 4>, std::vector<float>, GeometricInitial, unsigned>;
 
     struct VelocityConfig {
         VectorLayout layout;
@@ -231,7 +227,6 @@ namespace pyro {
         Phase phase;
         Track<std::array<float, 3>> value;
         Track<float> rate;
-        std::optional<std::vector<float>> samples;
     };
 
     struct SimulationConfig {

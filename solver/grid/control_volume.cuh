@@ -2,13 +2,15 @@
 #define PYRO_SOLVER_GRID_CONTROL_VOLUME_CUH
 #include "field.cuh"
 #include <cstddef>
+#include <cuda/cmath>
+#include <cuda/launch>
 #include <cuda/stream>
 
 namespace pyro {
     namespace detail {
         template <typename Volume, typename Operation, typename... Args>
         __global__ void sweep(Args... args) {
-            const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            const unsigned i = cuda::gpu_thread.index(cuda::grid).x;
             if constexpr (Volume::count % 256 != 0)
                 if (i >= Volume::count) return;
             Operation::run(Volume::index(i), args...);
@@ -21,7 +23,7 @@ namespace pyro {
 
         static constexpr auto n            = Lattice::active_box.extent;
         static constexpr unsigned count    = Lattice::active_box.size();
-        static constexpr std::size_t bytes = (count * sizeof(float) + 15) / 16 * 16;
+        static constexpr std::size_t bytes = cuda::round_up(count * sizeof(float), 16);
         using Scalar                       = Field<typename Lattice::Domain, FP32, site, Storage::Linear, NoGhost>;
 
         __host__ __device__ static constexpr int3 index(unsigned i) {
@@ -48,7 +50,7 @@ namespace pyro {
 
         template <typename Operation, typename... Args>
         static void launch(cuda::stream_ref stream, Args... args) {
-            detail::sweep<ControlVolume, Operation><<<(count + 255) / 256, 256, 0, stream.get()>>>(args...);
+            cuda::launch(stream, cuda::distribute<256>(count), detail::sweep<ControlVolume, Operation, Args...>, args...);
         }
     };
 }

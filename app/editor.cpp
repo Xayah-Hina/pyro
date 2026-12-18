@@ -43,8 +43,7 @@ namespace pyro::app {
             auto surface = device.instance.createWin32SurfaceKHR({.hinstance = GetModuleHandleW(nullptr), .hwnd = window});
             if (!device.physical.getSurfaceSupportKHR(device.family, *surface)) throw std::runtime_error("Queue cannot present");
 
-            const cuda::stream_ref stream{simulation.stream};
-            const auto gpu = stream.device();
+            const auto gpu = simulation.stream.device();
             const cuda::timed_event step_begin{gpu}, step_end{gpu};
             Volume volume(device, simulation, settings.field, settings.channel, true);
             Renderer renderer(device, volume, simulation.domain, initial_size);
@@ -95,9 +94,9 @@ namespace pyro::app {
 
                     const bool publish = (!paused || !volume.ready) && !volume.pending;
                     if (publish) {
-                        step_begin.record(stream);
+                        step_begin.record(simulation.stream);
                         simulation.advance(paused ? 0u : 1u);
-                        step_end.record(stream);
+                        step_end.record(simulation.stream);
                         volume.publish();
                     }
                     const auto completed = device.logical.waitForFences(*fence, true, ~std::uint64_t{});

@@ -1,11 +1,15 @@
 #ifndef PYRO_SOLVER_GRID_FIELD_CUH
 #define PYRO_SOLVER_GRID_FIELD_CUH
 #include "grid.cuh"
+#include "solver/core/block.cuh"
 #include "solver/core/memory.cuh"
 #include <concepts>
+#include <cuda/algorithm>
+#include <cuda/launch>
 #include <cuda/memory_pool>
 #include <cuda/stream>
 #include <cuda_runtime.h>
+#include <span>
 #include <type_traits>
 
 namespace pyro {
@@ -39,6 +43,21 @@ namespace pyro {
 
         template <typename A, typename B>
         concept SameGrid = OnGrid<A, typename B::FieldType::Domain>;
+
+        template <typename Write, typename Function>
+        __global__ void generate_field(Block3D::Config config, Write dst, Function function) {
+            constexpr auto box = Write::Lattice::active_box;
+            const int3 local   = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(local, box.extent)) return;
+            const auto index    = box.global_index(local);
+            const auto position = Write::Lattice::Domain::template index_to_world<Write::Lattice::location>(index);
+            dst.store(index, function(position));
+        }
+
+        template <typename Write, typename Function>
+        void generate(Write dst, Function function, cuda::stream_ref stream) {
+            cuda::launch(stream, Block3D::config(Write::Lattice::active_box.extent), generate_field<Write, Function>, dst, function);
+        }
     }
 
     template <typename F>
@@ -117,6 +136,27 @@ namespace pyro {
 
         ReadView read_view() const noexcept { return {storage.read_view()}; }
         WriteView write_view() noexcept { return {storage.write_view()}; }
+
+        void fill(Value value, cuda::stream_ref stream) {
+            if constexpr (kind == Storage::Linear && std::same_as<Layers, NoGhost> && std::same_as<Value, float>) {
+                if (value == 0.f) {
+                    cuda::fill_bytes(stream, storage.buffer, 0);
+                    return;
+                }
+            }
+            generate([value] __device__(float3) { return value; }, stream);
+        }
+
+        template <typename Function>
+        void generate(Function function, cuda::stream_ref stream) {
+            detail::generate(write_view(), function, stream);
+        }
+
+        void upload(std::span<const float> samples, cuda::stream_ref stream)
+            requires (std::same_as<Format, FP32> && kind == Storage::Linear && std::same_as<Layers, NoGhost>)
+        {
+            cuda::copy_bytes(stream, samples, storage.buffer, {.src_access_order = cuda::source_access_order::during_api_call});
+        }
     };
 
     template <typename Lattice, Axis axis>

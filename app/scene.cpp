@@ -59,6 +59,20 @@ namespace pyro::app {
             return {data.begin(), data.end()};
         }
 
+        std::array<float, 4> field_value(const pxr::UsdPrim& prim, const std::string& key, int channels, pxr::UsdTimeCode time) {
+            if (channels == 1) return {read_value<float>(prim, key, time)};
+            if (channels == 2) {
+                const auto v = read_value<pxr::GfVec2f>(prim, key, time);
+                return {v[0], v[1]};
+            }
+            if (channels == 3) {
+                const auto v = read_value<pxr::GfVec3f>(prim, key, time);
+                return {v[0], v[1], v[2]};
+            }
+            const auto v = read_value<pxr::GfVec4f>(prim, key, time);
+            return {v[0], v[1], v[2], v[3]};
+        }
+
         template <typename T>
         Track<T> track(const pxr::UsdPrim& prim, const std::string& key) {
             Track<T> result;
@@ -67,16 +81,8 @@ namespace pyro::app {
             if (attr) attr.GetTimeSamples(&times);
             const auto sample = [&](pxr::UsdTimeCode time) {
                 if constexpr (std::same_as<T, std::array<float, 3>>) return vector3(read_value<pxr::GfVec3f>(prim, key, time));
-                else if constexpr (std::same_as<T, std::array<float, 4>>) {
-                    const int channels = read_value<int>(prim, "pyro:channels");
-                    if (channels == 1) return T{read_value<float>(prim, key, time)};
-                    if (channels == 2) {
-                        const auto a = read_value<pxr::GfVec2f>(prim, key, time);
-                        return T{a[0], a[1]};
-                    }
-                    const auto a = read_value<pxr::GfVec4f>(prim, key, time);
-                    return T{a[0], a[1], a[2], a[3]};
-                } else if (key == "pyro:dt" || key == "pyro:max_dt") return float(read_value<double>(prim, key, time));
+                else if constexpr (std::same_as<T, std::array<float, 4>>) return field_value(prim, key, read_value<int>(prim, "pyro:channels"), time);
+                else if (key == "pyro:dt" || key == "pyro:max_dt") return float(read_value<double>(prim, key, time));
                 else return read_value<float>(prim, key, time);
             };
             if (times.empty()) result.value = sample(pxr::UsdTimeCode::Default());
@@ -147,15 +153,12 @@ namespace pyro::app {
             return data;
         }
 
-        Geometry geometry(const pxr::UsdPrim& owner, const pxr::UsdPrim& domain, const pxr::SdfPath& path) {
-            Geometry g{};
+        unsigned add_geometry(SimulationConfig& config, const pxr::UsdPrim& owner, const pxr::UsdPrim& domain) {
+            const auto id   = unsigned(config.geometry.size());
+            auto& g         = config.geometry.emplace_back();
+            const auto path = target(owner, "pyro:geometry");
             const auto prim = owner.GetStage()->GetPrimAtPath(path);
             const auto type = prim.GetTypeName().GetString();
-            if (type == "Scope") {
-                g.shape = Shape::Mask;
-                g.mask  = samples(prim, "pyro:mask");
-                return g;
-            }
             if (type == "Sphere") g.shape = Shape::Sphere;
             else if (type == "Cube") g.shape = Shape::Box;
             else if (type == "Cylinder") g.shape = choice<Shape>(prim, "axis", {{"X", Shape::CylinderX}, {"Y", Shape::CylinderY}, {"Z", Shape::CylinderZ}});
@@ -202,7 +205,7 @@ namespace pyro::app {
                     g.center.keys.push_back({t, p});
                     g.radii.keys.push_back({t, r});
                 }
-            return g;
+            return id;
         }
     }
 
@@ -272,10 +275,9 @@ namespace pyro::app {
         if (expansion == "constant") pressure.expansion = read_value<float>(p, "pyro:expansion_rate");
         else if (expansion == "field") pressure.expansion = samples(p, "pyro:expansion_values");
         else if (expansion != "none") throw std::runtime_error("Unsupported expansion: " + expansion);
-        const auto guess = [&](const char* key) { return choice<InitialGuess>(p, key, {{"zero", InitialGuess::Zero}, {"existing", InitialGuess::Existing}}); };
-        pressure.guess   = guess("pyro:initial_guess");
-        if (read_value<bool>(p, "pyro:project_initial")) pressure.initial_projection = guess("pyro:first_guess");
-        if (pressure.initial_projection.value_or(pressure.guess) == InitialGuess::Existing) pressure.potential = samples(p, "pyro:potential");
+        pressure.project_initial = read_value<bool>(p, "pyro:project_initial");
+        pressure.guess           = choice<InitialGuess>(p, "pyro:initial_guess", {{"zero", InitialGuess::Zero}, {"existing", InitialGuess::Existing}});
+
         auto& scheme        = pressure.scheme;
         scheme.method       = choice<LinearMethod>(p, "pyro:solver", {{"cg", LinearMethod::CG}, {"diagonal_pcg", LinearMethod::DiagonalPCG}, {"cached_diagonal_pcg", LinearMethod::CachedDiagonalPCG}, {"mgpcg", LinearMethod::MGPCG}, {"mg", LinearMethod::Multigrid}});
         scheme.reduction    = precision(p, "pyro:reduction");
@@ -293,56 +295,22 @@ namespace pyro::app {
             pressure.coarse_steps = read_value<int>(mg, "pyro:coarse_steps");
             if (m.smoother != RelaxationMethod::RedBlackGaussSeidel) pressure.omega = read_value<float>(mg, "pyro:omega");
         }
-        const auto fields = domain.GetChild(pxr::TfToken("Fields"));
+        const auto initial = [&](const pxr::UsdPrim& prim, int channels) {
+            InitialConfig init{field_value(prim, "pyro:initial_value", channels, pxr::UsdTimeCode::Default())};
+            if (prim.GetRelationship(pxr::TfToken("pyro:geometry"))) init.geometry = add_geometry(config, prim, domain);
+            return init;
+        };
+        v.initial = initial(velocity, 3);
+
         pxr::SdfPathVector paths;
-        for (const auto& prim : fields.GetChildren()) paths.push_back(prim.GetPath());
-        const auto field_index = [&](const pxr::UsdPrim& prim, const char* key) {
-            const auto path = target(prim, key);
-            const auto it   = std::ranges::find(paths, path);
-            if (it == paths.end()) throw std::runtime_error("Unknown field reference: " + path.GetString());
-            return unsigned(it - paths.begin());
-        };
-        std::map<pxr::SdfPath, unsigned> masks;
-        const auto geometry_index = [&](const pxr::UsdPrim& owner) {
-            const auto path = target(owner, "pyro:geometry");
-            if (const auto it = masks.find(path); it != masks.end()) return it->second;
-            const auto id = unsigned(config.geometry.size());
-            if (config.geometry.emplace_back(geometry(owner, domain, path)).shape == Shape::Mask) masks.emplace(path, id);
-            return id;
-        };
-        const auto initial = [&](const pxr::UsdPrim& prim, InitialConfig& init, int channels) {
-            const auto method = token(prim, "pyro:initial");
-            if (method == "zero") return;
-            if (method == "field") {
-                if (channels == 3) throw std::runtime_error("Velocity requires vector initial data");
-                init = field_index(prim, "pyro:initial_field");
-                return;
-            }
-            if (method == "samples") init = samples(prim, "pyro:initial_values");
-            else {
-                if (method != "geometry" && method != "constant") throw std::runtime_error("Unsupported initial condition: " + method);
-                std::array<float, 4> values{};
-                if (channels == 1) values[0] = read_value<float>(prim, "pyro:initial_value");
-                else if (channels == 3) {
-                    const auto v = read_value<pxr::GfVec3f>(prim, "pyro:initial_value");
-                    values       = {v[0], v[1], v[2]};
-                } else {
-                    const auto data = samples(prim, "pyro:initial_values");
-                    if (int(data.size()) != channels) throw std::runtime_error("Initial channel count mismatch");
-                    std::copy(data.begin(), data.end(), values.begin());
-                }
-                if (method == "geometry") init = GeometricInitial{geometry_index(prim), values};
-                else init = values;
-            }
-        };
-        initial(velocity, v.initial, 3);
-        for (const auto& prim : fields.GetChildren()) {
+        for (const auto& prim : domain.GetChild(pxr::TfToken("Fields")).GetChildren()) {
+            paths.push_back(prim.GetPath());
             auto& field = config.fields.emplace_back();
             field.name  = prim.GetName().GetString();
             field.site  = choice<Location>(prim, "pyro:location", {{"cell", Location::Cell}, {"face_x", Location::FaceX}, {"face_y", Location::FaceY}, {"face_z", Location::FaceZ}, {"edge_x", Location::EdgeX}, {"edge_y", Location::EdgeY}, {"edge_z", Location::EdgeZ}, {"vertex", Location::Vertex}});
             format(prim, field);
-            field.channels = read_value<int>(prim, "pyro:channels");
-            initial(prim, field.initial, field.channels);
+            field.channels     = read_value<int>(prim, "pyro:channels");
+            field.initial      = initial(prim, field.channels);
             const bool flux    = choice<bool>(prim, "pyro:transport", {{"characteristic", false}, {"flux", true}});
             const bool coupled = flux && read_value<bool>(prim, "pyro:coupled");
             const auto carrier = coupled ? CarrierTime::Old : choice<CarrierTime>(prim, "pyro:carrier", {{"old", CarrierTime::Old}, {"new", CarrierTime::New}, {"interpolated", CarrierTime::Interpolated}, {"midpoint", CarrierTime::Midpoint}}, [&](CarrierTime time) { return (!flux || time != CarrierTime::Interpolated) && (clock.integration == Integration::Midpoint || time != CarrierTime::Midpoint); });
@@ -362,6 +330,12 @@ namespace pyro::app {
                 if (grid.boundaries[i].kind != FlowCondition::SlipWall) field.exterior[i] = track<std::array<float, 4>>(prim, std::string("pyro:exterior:") + faces[i]);
             field.diffusion = diffusion(prim, "Diffusion", false, coupled);
         }
+        const auto field_index = [&](const pxr::UsdPrim& prim, const char* key) {
+            const auto path = target(prim, key);
+            const auto it   = std::ranges::find(paths, path);
+            if (it == paths.end()) throw std::runtime_error("Unknown field reference: " + path.GetString());
+            return unsigned(it - paths.begin());
+        };
         const auto lift = domain.GetChild(pxr::TfToken("Buoyancy"));
         if (read_value<bool>(lift, "pyro:enabled")) {
             auto& b          = config.buoyancy.emplace();
@@ -389,7 +363,7 @@ namespace pyro::app {
         const auto emitters = world.GetChild(pxr::TfToken("Emitters"));
         if (read_value<bool>(emitters, "pyro:enabled"))
             for (const auto& emitter : emitters.GetChildren()) {
-                const auto index = geometry_index(emitter);
+                const auto index = add_geometry(config, emitter, domain);
                 for (const auto& op : emitter.GetChildren()) {
                     if (target(op, "pyro:field") == velocity.GetPath()) {
                         auto& drive    = config.drives.emplace_back();
@@ -397,8 +371,7 @@ namespace pyro::app {
                         drive.mode     = choice<VelocityMode>(op, "pyro:mode", {{"acceleration", VelocityMode::Acceleration}, {"target", VelocityMode::Target}, {"set", VelocityMode::Set}});
                         drive.phase    = phase(op, "pyro:phase", true);
                         if (drive.mode == VelocityMode::Target) drive.rate = track<float>(op, "pyro:rate");
-                        if (choice<bool>(op, "pyro:input", {{"uniform", false}, {"samples", true}})) drive.samples = samples(op, "pyro:values");
-                        else drive.value = track<std::array<float, 3>>(op, "pyro:value");
+                        drive.value = track<std::array<float, 3>>(op, "pyro:value");
                     } else {
                         auto& src    = config.emitters.emplace_back();
                         src.geometry = index;

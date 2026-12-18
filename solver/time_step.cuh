@@ -6,10 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cuda/algorithm>
 #include <cuda/buffer>
 #include <cuda/memory_pool>
+#include <cuda/std/span>
 #include <cuda/stream>
-#include <stdexcept>
 #include <utility>
 
 namespace pyro {
@@ -38,8 +39,7 @@ namespace pyro {
                 measure.template operator()<typename Faces::Y>();
                 measure.template operator()<typename Faces::Z>();
             }
-            const auto status = cudaMemcpyAsync(host.data(), rates, sizeof(Rates), cudaMemcpyDeviceToHost, stream.get());
-            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            cuda::copy_bytes(stream, cuda::std::span{rates, 1}, host, {.src_access_order = cuda::source_access_order::stream});
             stream.sync();
             const auto r          = *host.data();
             const float flux_rate = std::max(r.cell, r.momentum) / limits.outflow;
@@ -95,7 +95,7 @@ namespace pyro {
         }();
 
         cuda::stream_ref stream;
-        cuda::buffer<std::byte, cuda::mr::device_accessible> data;
+        cuda::device_buffer<std::byte> data;
         decltype(cuda::make_pinned_buffer<Rates>(std::declval<cuda::stream_ref>(), 1, cuda::no_init)) host;
     };
 }

@@ -11,6 +11,8 @@
 #include <concepts>
 #include <cstddef>
 #include <cuda/buffer>
+#include <cuda/cmath>
+#include <cuda/launch>
 #include <cuda/memory_pool>
 #include <cuda/std/array>
 #include <cuda/stream>
@@ -40,9 +42,9 @@ namespace pyro {
         enum struct Defect { Reconstruct, Increment, Save, Restore };
 
         template <Defect mode, typename Cells, typename Faces, typename History>
-        __global__ void reconstruct_faces(Cells cells, Faces faces, unsigned fixed, BoundaryValues<float> values, History history) {
-            const int3 index = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, Cells::FieldType::Domain::resolution)) return;
+        __global__ void reconstruct_faces(Block3D::Config config, Cells cells, Faces faces, unsigned fixed, BoundaryValues<float> values, History history) {
+            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, Cells::FieldType::Domain::resolution)) return;
 
             const auto write = [&]<Axis axis>(auto face) {
                 using Geometry   = FieldAxis<typename Cells::Lattice, axis>;
@@ -83,9 +85,9 @@ namespace pyro {
         }
 
         template <typename Op, typename Faces, typename Write, typename Target>
-        __global__ void projection_rhs(Op op, Faces faces, Write rhs, BoundaryValues<float> pressure, Target target) {
-            const int3 index = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, Op::Domain::resolution)) return;
+        __global__ void projection_rhs(Block3D::Config config, Op op, Faces faces, Write rhs, BoundaryValues<float> pressure, Target target) {
+            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, Op::Domain::resolution)) return;
             float value = -DifferentialOperators<2>::divergence(faces, index);
             if constexpr (std::same_as<Target, float>) value += target;
             else if constexpr (!std::is_null_pointer_v<Target>) value += target.load(index);
@@ -94,15 +96,15 @@ namespace pyro {
         }
 
         template <typename Op, typename Cells, typename Faces, typename Read, typename Status>
-        __global__ void correct_velocity(Op op, Cells cells, Faces faces, Read phi, BoundaryValues<float> pressure, Status status) {
+        __global__ void correct_velocity(Block3D::Config config, Op op, Cells cells, Faces faces, Read phi, BoundaryValues<float> pressure, Status status) {
             if constexpr (requires { status.failed(); }) {
                 if (status.failed()) return;
             } else if constexpr (!std::is_null_pointer_v<Status>) {
                 if (solve_failed(*status)) return;
             }
 
-            const int3 index = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, Op::Domain::resolution)) return;
+            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, Op::Domain::resolution)) return;
             constexpr bool collocated = !std::is_null_pointer_v<Cells>;
             const auto correct        = [&]<Axis axis>(auto face) -> float {
                 using Geometry  = FieldAxis<typename Read::Lattice, axis>;
@@ -193,7 +195,7 @@ namespace pyro {
         template <typename SolverWorkspace>
         struct Workspace {
             static constexpr std::size_t alignment     = SolverWorkspace::alignment;
-            static constexpr std::size_t solver_offset = (Potential::Memory::byte_count + alignment - 1) / alignment * alignment;
+            static constexpr std::size_t solver_offset = cuda::round_up(Potential::Memory::byte_count, alignment);
             static constexpr std::size_t byte_count    = solver_offset + SolverWorkspace::byte_count;
 
             typename Potential::WriteView rhs;
@@ -211,22 +213,22 @@ namespace pyro {
 
         template <detail::Defect mode, detail::ProjectionView<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename History>
         void reconstruct_faces(Cells cells, Faces faces, const BoundaryValues<float>& values, cuda::stream_ref stream, History history) const {
-            detail::reconstruct_faces<mode><<<blocks, threads, 0, stream.get()>>>(cells, faces, boundary.fixed, boundary.velocity_values(values), history);
+            cuda::launch(stream, config, detail::reconstruct_faces<mode, Cells, Faces, History>, cells, faces, boundary.fixed, boundary.velocity_values(values), history);
         }
 
         template <detail::ProjectionOperator<Domain> Op, detail::ProjectionView<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, true> Write, detail::ProjectionTarget<Domain> Target>
         void build_rhs(const Op& op, Faces faces, Write rhs, const BoundaryValues<float>& values, cuda::stream_ref stream, Target target) const {
-            detail::projection_rhs<<<blocks, threads, 0, stream.get()>>>(op, faces, rhs, boundary.pressure_values(values), target);
+            cuda::launch(stream, config, detail::projection_rhs<Op, Faces, Write, Target>, op, faces, rhs, boundary.pressure_values(values), target);
         }
 
         template <detail::ProjectionOperator<Domain> Op, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, false> Read, typename Status>
         void correct_faces(const Op& op, Faces faces, Read phi, const BoundaryValues<float>& values, cuda::stream_ref stream, Status status) const {
-            detail::correct_velocity<<<blocks, threads, 0, stream.get()>>>(op, nullptr, faces, phi, boundary.pressure_values(values), status);
+            cuda::launch(stream, config, detail::correct_velocity<Op, std::nullptr_t, Faces, Read, Status>, op, nullptr, faces, phi, boundary.pressure_values(values), status);
         }
 
         template <detail::ProjectionOperator<Domain> Op, detail::ProjectionVelocity<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, false> Read, typename Status>
         void correct_cells(const Op& op, Cells cells, Faces faces, Read phi, const BoundaryValues<float>& values, cuda::stream_ref stream, Status status) const {
-            detail::correct_velocity<<<blocks, threads, 0, stream.get()>>>(op, cells, faces, phi, boundary.pressure_values(values), status);
+            cuda::launch(stream, config, detail::correct_velocity<Op, Cells, Faces, Read, Status>, op, cells, faces, phi, boundary.pressure_values(values), status);
         }
 
         template <InitialGuess guess, FacePrediction prediction, typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Field, typename Iteration, typename Output, detail::ProjectionTarget<Domain> Target>
@@ -248,8 +250,7 @@ namespace pyro {
         }
 
     private:
-        static constexpr auto threads = Block3D<32, 4, 2>::threads;
-        static constexpr auto blocks  = Block3D<32, 4, 2>::blocks(Domain::resolution);
+        static constexpr auto config = Block3D::config(Domain::resolution);
     };
 }
 #endif

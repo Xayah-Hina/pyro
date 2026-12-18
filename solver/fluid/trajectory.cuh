@@ -5,6 +5,7 @@
 #include "solver/numerics/types.cuh"
 #include "types.cuh"
 #include <concepts>
+#include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/stream>
 #include <cuda_runtime.h>
@@ -68,10 +69,10 @@ namespace pyro {
         concept EventMap = FieldView<View, writable> && OnGrid<View, Domain> && std::same_as<typename View::FieldType::Value, float4> && std::same_as<typename View::FieldType::Format, FP32x4>;
 
         template <typename Scheme, TraceDirection direction, Filter filter, typename Write, typename... Frames>
-        __global__ void trace_map(Write dst, float dt, Frames... frames) {
+        __global__ void trace_map(Block3D::Config config, Write dst, float dt, Frames... frames) {
             constexpr auto n = Write::Lattice::active_box.extent;
-            const int3 index = Block3D<32, 4, 2>::index();
-            if (!Block3D<32, 4, 2>::contains(index, n)) return;
+            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
+            if (!Block3D::contains(index, n)) return;
             constexpr auto site = Write::Lattice::location;
             const auto point    = Scheme::template trace_at<direction, site, filter>(index, dt, frames...);
             dst.store(index, point.pack());
@@ -141,20 +142,18 @@ namespace pyro {
         template <TraceDirection direction, Filter filter, typename View, typename Write, typename Boundary>
             requires detail::TraceVelocity<filter, Domain, View> && detail::EventMap<Write, Domain, true>
         static void map(View velocity, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
-            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, boundary, velocity);
+            cuda::launch(stream, map_config<Write>, detail::trace_map<Trajectory, direction, filter, Write, Boundary, View>, dst, dt, boundary, velocity);
         }
 
         template <TraceDirection direction, Filter filter, typename Current, typename Next, typename Write, typename Boundary>
             requires detail::TraceVelocity<filter, Domain, Current> && detail::TraceVelocity<filter, Domain, Next> && detail::EventMap<Write, Domain, true>
         static void map(Current current, Next next, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
-            detail::trace_map<Trajectory, direction, filter><<<map_blocks<Write>, threads, 0, stream.get()>>>(dst, dt, boundary, current, next);
+            cuda::launch(stream, map_config<Write>, detail::trace_map<Trajectory, direction, filter, Write, Boundary, Current, Next>, dst, dt, boundary, current, next);
         }
 
     private:
-        static constexpr auto threads = Block3D<32, 4, 2>::threads;
-
         template <typename Write>
-        static constexpr dim3 map_blocks = Block3D<32, 4, 2>::blocks(Write::Lattice::active_box.extent);
+        static constexpr auto map_config = Block3D::config(Write::Lattice::active_box.extent);
 
         template <typename Read, typename View, typename... Next>
         __device__ static float3 interpolate(float time, const Read& read, const View& current, const Next&... next) {

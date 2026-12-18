@@ -17,7 +17,6 @@ namespace pyro::compiled {
         Shape shape;
         Falloff falloff;
         VelocityMode mode;
-        bool discrete;
         constexpr bool operator==(const Drive&) const = default;
     };
 
