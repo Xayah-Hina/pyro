@@ -1,8 +1,8 @@
-#ifndef PYRO_SOLVER_SPECIALIZATIONS_CUH
-#define PYRO_SOLVER_SPECIALIZATIONS_CUH
+#ifndef PYRO_SOLVER_SETUP_SPECIALIZATIONS_CUH
+#define PYRO_SOLVER_SETUP_SPECIALIZATIONS_CUH
 #include "config.cuh"
 #include "solver/grid/presets.cuh"
-#include "step.cuh"
+#include "solver/step.cuh"
 #include <tuple>
 
 namespace pyro::compiled {
@@ -42,6 +42,13 @@ namespace pyro::compiled {
         static constexpr std::array characteristic{CharacteristicConfig{AdvectionMethod::SemiLagrangian, TraceMethod::Midpoint, 1, Filter::Trilinear, Filter::Trilinear, Limiter::None, false, CarrierTime::Old}};
         static constexpr std::array<MomentumConfig, 0> momentum{};
         static constexpr std::array<DiffusionScheme, 0> viscosity{};
+    };
+
+    template <typename Advance>
+    struct Forces;
+
+    template <>
+    struct Forces<MacEuler> {
         static constexpr std::array buoyancy{BuoyancySpec{BuoyancyMode::Combined, ForceDirection::Y}};
         static constexpr std::array<Drive, 0> drives{};
     };
@@ -51,14 +58,14 @@ namespace pyro::compiled {
 
     template <>
     struct Fields<MacEuler> {
-        using Storage = std::variant<FieldState<FieldSlots<Cell, false>>>;
+        using Storage = std::variant<FieldState<Cell, false>>;
     };
 
     template <typename Advance, typename Slots>
     struct Transport;
 
     template <>
-    struct Transport<MacEuler, FieldSlots<Cell, false>> {
+    struct Transport<MacEuler, FieldState<Cell, false>> {
         static constexpr std::array characteristic{CharacteristicConfig{AdvectionMethod::BFECC, TraceMethod::Midpoint, 1, Filter::Trilinear, Filter::CatmullRom, Limiter::Revert, false, CarrierTime::New}, CharacteristicConfig{AdvectionMethod::MacCormack, TraceMethod::Midpoint, 1, Filter::Trilinear, Filter::Trilinear, Limiter::Clamp, false, CarrierTime::New}};
         static constexpr std::array<FluxConfig, 0> flux{};
         static constexpr std::array<DiffusionScheme, 0> diffusion{};

@@ -1,78 +1,52 @@
-#ifndef PYRO_SOLVER_VELOCITY_STAGE_CUH
-#define PYRO_SOLVER_VELOCITY_STAGE_CUH
-#include "config.cuh"
-#include "execution_status.cuh"
+#ifndef PYRO_SOLVER_STEP_VELOCITY_CUH
+#define PYRO_SOLVER_STEP_VELOCITY_CUH
+#include "execution.cuh"
 #include "solver/fluid/advection.cuh"
 #include "solver/fluid/diffusion.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/integration.cuh"
-#include "solver/fluid/state.cuh"
+#include "state.cuh"
 #include <algorithm>
+#include <functional>
 #include <optional>
 
 namespace pyro {
     template <typename State, Integration method>
     struct VelocityStage {
-        using Domain                     = typename State::Domain;
-        using Velocity                   = typename State::Velocity;
-        static constexpr auto integrator = method;
-        using Faces                      = typename State::FaceVelocity;
-        static constexpr bool mac        = Velocity::vector_layout == VectorLayout::MAC;
+        using Velocity            = typename State::Velocity;
+        using Faces               = typename State::FaceVelocity;
+        static constexpr bool mac = State::mac;
 
         State& state;
-        const Prediction prediction;
         const FlowConditions conditions;
         const AdvectionBoundary<true> boundary;
         AdvectionValues<float3> exterior{};
-        const DomainConfig* animated_exterior{};
+        std::function<BoundaryValues<float3>(double)> sample_exterior;
         StepExecution& execution;
         std::size_t workspace_bytes{}, report_bytes{};
         std::optional<Splitting> split;
         float viscosity{};
         BoundaryValues<float> start_values{}, end_values{};
 
-        VelocityStage(State& state, const FlowConditions& flow, Prediction prediction, StepExecution& execution)
+        VelocityStage(State& state, const FlowConditions& flow, StepExecution& execution)
             : state(state),
-              prediction(prediction),
               conditions(flow),
               boundary(flow),
               execution(execution) {
             if constexpr (method != Integration::Euler) {
-                intermediate_faces.emplace(execution.stream, execution.pool);
-                if constexpr (!mac) intermediate_cells.emplace(execution.stream, execution.pool);
-            }
-        }
-
-        static auto sample(const DomainConfig& config, double t) {
-            return BoundaryValues<float3>::generate([&](int i) {
-                const auto v = config.boundaries[i].velocity.at(t);
-                return float3{v[0], v[1], v[2]};
-            });
-        }
-
-        Faces& faces(int slot) {
-            if (slot == detail::split_slot) return *split_faces;
-            if (slot == detail::intermediate_slot) return *intermediate_faces;
-            return state.face[slot];
-        }
-
-        Velocity& at(int slot) {
-            if constexpr (mac) return faces(slot);
-            else {
-                if (slot == detail::split_slot) return *split_cells;
-                if (slot == detail::intermediate_slot) return *intermediate_cells;
-                return state.cell[slot];
+                state.intermediate_faces.emplace(execution.stream, execution.pool);
+                if constexpr (!mac) state.intermediate_cells.emplace(execution.stream, execution.pool);
             }
         }
 
         void predict(const StageInput& stage) {
-            if (animated_exterior) {
-                if (momentum) exterior.current = sample(*animated_exterior, stage.time.at(stage.scheme.input));
-                else if (stage.index == 0) exterior = {sample(*animated_exterior, stage.time.start), sample(*animated_exterior, stage.time.at(1.f))};
+            if (sample_exterior) {
+                if (momentum) exterior.current = sample_exterior(stage.time.at(stage.scheme.input_fraction));
+                else if (stage.index == 0) exterior = {sample_exterior(stage.time.start), sample_exterior(stage.time.at(1.f))};
             }
             (this->*transport)(stage);
             if constexpr (!mac)
-                if (prediction == Prediction::Independent) (this->*transport_faces)(stage);
+                if (state.prediction == Prediction::Independent) (this->*transport_faces)(stage);
         }
 
         template <typename Op, typename Trace, Filter filter, bool reuse>
@@ -96,7 +70,7 @@ namespace pyro {
             workspace_bytes = std::max(workspace_bytes, Op::template byte_count<Velocity>());
             transport       = &VelocityStage::momentum_step<Op, false>;
             if constexpr (!mac)
-                if (prediction == Prediction::Independent) {
+                if (state.prediction == Prediction::Independent) {
                     workspace_bytes = std::max(workspace_bytes, Op::template byte_count<Faces>());
                     transport_faces = &VelocityStage::momentum_step<Op, true>;
                 }
@@ -116,10 +90,10 @@ namespace pyro {
             } else report_bytes = 3 * sizeof(typename Op::Report);
             workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Velocity>());
             if constexpr (!mac)
-                if (prediction == Prediction::Independent) workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Faces>());
+                if (state.prediction == Prediction::Independent) workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Faces>());
             if (split == Splitting::Strang) {
-                split_faces.emplace(execution.stream, execution.pool);
-                if constexpr (!mac) split_cells.emplace(execution.stream, execution.pool);
+                state.split_faces.emplace(execution.stream, execution.pool);
+                if constexpr (!mac) state.split_cells.emplace(execution.stream, execution.pool);
             }
             diffuse = &VelocityStage::apply_viscosity<Op>;
         }
@@ -140,8 +114,6 @@ namespace pyro {
     private:
         void (VelocityStage::*accumulate)(const StageInput&){};
         void (VelocityStage::*diffuse)(int, int, int, float, float, float){};
-        std::optional<Faces> intermediate_faces, split_faces;
-        std::optional<Velocity> intermediate_cells, split_cells;
         bool momentum{};
         FixedBudget iterations{};
         void (VelocityStage::*transport)(const StageInput&){};
@@ -150,16 +122,16 @@ namespace pyro {
 
         template <bool face>
         auto& field(int slot) {
-            if constexpr (face) return faces(slot);
-            else return at(slot);
+            if constexpr (face) return state.faces(slot);
+            else return state.velocity(slot);
         }
 
         template <typename Op, typename Trace, Filter filter, bool reuse, bool face>
         void advect(const StageInput& stage) {
-            const auto src     = field<face>(stage.base).read_view();
-            const auto dst     = field<face>(stage.output).write_view();
-            const auto carrier = faces(stage.input).read_view();
-            const auto values  = method == Integration::Midpoint ? exterior.interval(0.f, stage.scheme.output) : exterior;
+            const auto src     = field<face>(stage.base_slot).read_view();
+            const auto dst     = field<face>(stage.output_slot).write_view();
+            const auto carrier = state.faces(stage.input_slot).read_view();
+            const auto values  = method == Integration::Midpoint ? exterior.interval(0.f, stage.scheme.output_fraction) : exterior;
             if constexpr (Op::corrected) {
                 using F = typename decltype(dst)::FieldType;
                 typename Op::template Workspace<F, F, reuse> work(execution.scratch.data());
@@ -169,7 +141,7 @@ namespace pyro {
 
         template <typename Op, bool face>
         void momentum_step(const StageInput& stage) {
-            Op::apply(field<face>(stage.base).read_view(), field<face>(stage.input).read_view(), field<face>(stage.output).write_view(), faces(stage.input).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, exterior.current, boundary.walls);
+            Op::apply(field<face>(stage.base_slot).read_view(), field<face>(stage.input_slot).read_view(), field<face>(stage.output_slot).write_view(), state.faces(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, exterior.current, boundary.walls);
         }
 
         template <typename Op>
@@ -181,27 +153,27 @@ namespace pyro {
             };
             const float primary = limit.template operator()<Velocity>();
             if constexpr (!mac)
-                if (prediction == Prediction::Independent) return std::max(primary, limit.template operator()<Faces>());
+                if (state.prediction == Prediction::Independent) return std::max(primary, limit.template operator()<Faces>());
             return primary;
         }
 
         template <typename Op>
         void add_viscosity(const StageInput& stage) {
             const Viscosity<Op> op(viscosity, conditions, start_values, end_values);
-            op.accumulate(at(stage.input).read_view(), at(stage.output).write_view(), stage.dt(), stage.scheme.input, execution.stream);
+            op.accumulate(state.velocity(stage.input_slot).read_view(), state.velocity(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
             if constexpr (!mac)
-                if (prediction == Prediction::Independent) op.accumulate(faces(stage.input).read_view(), faces(stage.output).write_view(), stage.dt(), stage.scheme.input, execution.stream);
+                if (state.prediction == Prediction::Independent) op.accumulate(state.faces(stage.input_slot).read_view(), state.faces(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
         }
 
         template <typename Op>
         void apply_viscosity(int input, int output, int index, float dt, float from, float to) {
             const Viscosity<Op> op(viscosity, conditions, start_values, end_values);
             auto* report = reinterpret_cast<typename Op::Report*>(execution.diffusion.data());
-            op.apply(at(input).read_view(), at(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
+            op.apply(state.velocity(input).read_view(), state.velocity(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
             if constexpr (Op::implicit) execution.template record_diffusion<typename Op::Report>(StepOperation::Viscosity, index, 0);
             if constexpr (!mac)
-                if (prediction == Prediction::Independent) {
-                    op.apply(faces(input).read_view(), faces(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
+                if (state.prediction == Prediction::Independent) {
+                    op.apply(state.faces(input).read_view(), state.faces(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
                     if constexpr (Op::implicit) execution.template record_diffusion<typename Op::Report>(StepOperation::FaceViscosity, index, 0);
                 }
         }

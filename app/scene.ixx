@@ -1,5 +1,5 @@
 module;
-#include "solver/config.cuh"
+#include "solver/setup/config.cuh"
 
 export module app.scene;
 

@@ -1,7 +1,6 @@
 #ifndef PYRO_SOLVER_FLUID_BUOYANCY_CUH
 #define PYRO_SOLVER_FLUID_BUOYANCY_CUH
 #include "force.cuh"
-#include "state.cuh"
 #include "types.cuh"
 #include <cstddef>
 
@@ -32,27 +31,20 @@ namespace pyro {
         };
 
         template <typename Smoke, typename Heat>
-        auto bind(const Smoke& smoke, const Heat& temperature) const&
+        auto bind(Smoke smoke, Heat temperature) const
             requires (mode == BuoyancyMode::Combined)
         {
-            return [this, &smoke, &temperature](int current, int stage) {
-                auto s = detail::transport_input(smoke, current, stage);
-                auto t = detail::transport_input(temperature, current, stage);
-                static_assert(decltype(s)::Lattice::location == Location::Cell && decltype(t)::Lattice::location == Location::Cell);
-                return Sample<decltype(s), decltype(t)>{s, t, heat_lift, smoke_weight, up};
-            };
+            static_assert(Smoke::Lattice::location == Location::Cell && Heat::Lattice::location == Location::Cell);
+            return Sample<Smoke, Heat>{smoke, temperature, heat_lift, smoke_weight, up};
         }
 
-        template <typename Slots>
-        auto bind(const Slots& fields) const&
+        template <typename Scalar>
+        auto bind(Scalar field) const
             requires (mode != BuoyancyMode::Combined)
         {
-            return [this, &fields](int current, int stage) {
-                auto field = detail::transport_input(fields, current, stage);
-                static_assert(decltype(field)::Lattice::location == Location::Cell);
-                if constexpr (mode == BuoyancyMode::Temperature) return Sample<std::nullptr_t, decltype(field)>{nullptr, field, heat_lift, smoke_weight, up};
-                else return Sample<decltype(field), std::nullptr_t>{field, nullptr, heat_lift, smoke_weight, up};
-            };
+            static_assert(Scalar::Lattice::location == Location::Cell);
+            if constexpr (mode == BuoyancyMode::Temperature) return Sample<std::nullptr_t, Scalar>{nullptr, field, heat_lift, smoke_weight, up};
+            else return Sample<Scalar, std::nullptr_t>{field, nullptr, heat_lift, smoke_weight, up};
         }
     };
 }

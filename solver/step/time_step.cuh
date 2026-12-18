@@ -1,5 +1,5 @@
-#ifndef PYRO_SOLVER_TIME_STEP_CUH
-#define PYRO_SOLVER_TIME_STEP_CUH
+#ifndef PYRO_SOLVER_STEP_TIME_STEP_CUH
+#define PYRO_SOLVER_STEP_TIME_STEP_CUH
 #include "solver/core/reduction.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/grid/control_volume.cuh"

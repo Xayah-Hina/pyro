@@ -1,6 +1,6 @@
 #ifndef PYRO_SOLVER_SIMULATION_CUH
 #define PYRO_SOLVER_SIMULATION_CUH
-#include "config.cuh"
+#include "setup/config.cuh"
 #include <array>
 #include <cstdint>
 #include <cuda/stream>

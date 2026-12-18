@@ -1,5 +1,5 @@
-#ifndef PYRO_SOLVER_CONFIG_CUH
-#define PYRO_SOLVER_CONFIG_CUH
+#ifndef PYRO_SOLVER_SETUP_CONFIG_CUH
+#define PYRO_SOLVER_SETUP_CONFIG_CUH
 #include "solver/core/types.cuh"
 #include "solver/fluid/types.cuh"
 #include "solver/grid/types.cuh"

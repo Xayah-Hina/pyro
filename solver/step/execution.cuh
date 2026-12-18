@@ -1,5 +1,5 @@
-#ifndef PYRO_SOLVER_EXECUTION_STATUS_CUH
-#define PYRO_SOLVER_EXECUTION_STATUS_CUH
+#ifndef PYRO_SOLVER_STEP_EXECUTION_CUH
+#define PYRO_SOLVER_STEP_EXECUTION_CUH
 #include "solver/numerics/linear/solve_control.cuh"
 #include <cstdint>
 #include <cuda/algorithm>

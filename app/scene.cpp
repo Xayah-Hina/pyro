@@ -1,5 +1,5 @@
 module;
-#include "solver/config.cuh"
+#include "solver/setup/config.cuh"
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>

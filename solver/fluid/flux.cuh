@@ -216,14 +216,14 @@ namespace pyro {
 
         struct Update {
             template <typename T, typename Old, typename Write>
-            __device__ static void run(int3 p, T op, Old initial, Write dst, Stage stage, float dt) {
+            __device__ static void run(int3 p, T op, Old initial, Write dst, StageCoefficients stage, float dt) {
                 const float q = op.field.load(p);
                 dst.store(p, stage.update(initial.load(p), q, dt * op.rate(p)));
             }
         };
 
         template <typename Old, typename Read, typename Write, typename Faces>
-        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, float decay) {
+        static void apply(Old initial, Read src, Write dst, Faces faces, StageCoefficients stage, float dt, std::byte* scratch, cuda::stream_ref stream, FluxBoundary bc, float decay) {
             static_assert(Read::Lattice::location == Write::Lattice::location && Read::Lattice::location == Old::Lattice::location);
             static_assert(std::same_as<typename Read::Lattice::Domain, typename Faces::FieldType::Domain>);
             const Transport<Read, Faces> op{src, faces, bc, {scratch}};
@@ -240,19 +240,19 @@ namespace pyro {
         template <Integration method, typename Read, typename Write, typename Faces>
         static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary) {
             static_assert(limit == FluxLimit::None || method != Integration::Midpoint);
-            constexpr int count = Stage::count(method);
+            constexpr int count = StageCoefficients::count(method);
             const auto bc       = [&](int index) {
                 if constexpr (std::same_as<std::remove_cvref_t<decltype(boundary)>, FluxBoundary>) return boundary;
-                else return boundary(Stage::at(method, index).input);
+                else return boundary(StageCoefficients::at(method, index).input_fraction);
             };
-            if constexpr (count == 1) apply(src, src, dst, faces, Stage::at(method, 0), dt, scratch, stream, bc(0), 0.f);
+            if constexpr (count == 1) apply(src, src, dst, faces, StageCoefficients::at(method, 0), dt, scratch, stream, bc(0), 0.f);
             else {
                 typename ControlVolume<typename Read::Lattice>::Scalar::WriteView temp{{reinterpret_cast<float*>(scratch)}};
                 auto* work = scratch + ControlVolume<typename Read::Lattice>::bytes;
-                if constexpr (count == 3) apply(src, src, dst, faces, Stage::at(method, 0), dt, work, stream, bc(0), 0.f);
-                if constexpr (count == 3) apply(src, dst, temp, faces, Stage::at(method, 1), dt, work, stream, bc(1), 0.f);
-                else apply(src, src, temp, faces, Stage::at(method, 0), dt, work, stream, bc(0), 0.f);
-                apply(src, temp, dst, faces, Stage::at(method, count - 1), dt, work, stream, bc(count - 1), 0.f);
+                if constexpr (count == 3) apply(src, src, dst, faces, StageCoefficients::at(method, 0), dt, work, stream, bc(0), 0.f);
+                if constexpr (count == 3) apply(src, dst, temp, faces, StageCoefficients::at(method, 1), dt, work, stream, bc(1), 0.f);
+                else apply(src, src, temp, faces, StageCoefficients::at(method, 0), dt, work, stream, bc(0), 0.f);
+                apply(src, temp, dst, faces, StageCoefficients::at(method, count - 1), dt, work, stream, bc(count - 1), 0.f);
             }
         }
     };
@@ -269,7 +269,7 @@ namespace pyro {
         }
 
         template <typename Old, typename Read, typename Write, typename Faces>
-        static void apply(Old initial, Read src, Write dst, Faces faces, Stage stage, float dt, std::byte* scratch, cuda::stream_ref stream, const BoundaryValues<float3>& exterior, unsigned walls) {
+        static void apply(Old initial, Read src, Write dst, Faces faces, StageCoefficients stage, float dt, std::byte* scratch, cuda::stream_ref stream, const BoundaryValues<float3>& exterior, unsigned walls) {
             const auto component = [&]<Axis axis>() {
                 using Direction = FieldAxis<typename Faces::FieldType::X, axis>;
                 const FluxBoundary bc{{Direction::component(exterior.x_low), Direction::component(exterior.x_high), Direction::component(exterior.y_low), Direction::component(exterior.y_high), Direction::component(exterior.z_low), Direction::component(exterior.z_high)}, walls};

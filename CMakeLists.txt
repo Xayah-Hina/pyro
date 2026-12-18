@@ -58,7 +58,6 @@ add_library(pyro_solver STATIC
         solver/numerics/linear/krylov.cuh
 
         solver/fluid/types.cuh
-        solver/fluid/state.cuh
         solver/fluid/integration.cuh
         solver/fluid/flow_boundary.cuh
         solver/fluid/trajectory.cuh
@@ -74,15 +73,19 @@ add_library(pyro_solver STATIC
         solver/fluid/buoyancy.cuh
         solver/fluid/confinement.cuh
 
+        solver/step/state.cuh
+        solver/step/execution.cuh
+        solver/step/time_step.cuh
+        solver/step/velocity.cuh
+        solver/step/forces.cuh
+        solver/step/pressure.cuh
+        solver/step/fields.cuh
+
+        solver/setup/config.cuh
+        solver/setup/specializations.cuh
+        solver/setup/bind.cuh
+
         solver/step.cuh
-        solver/velocity_stage.cuh
-        solver/pressure_stage.cuh
-        solver/force_stage.cuh
-        solver/field_stage.cuh
-        solver/time_step.cuh
-        solver/execution_status.cuh
-        solver/config.cuh
-        solver/specializations.cuh
         solver/simulation.cuh
         solver/simulation.cu)
 target_include_directories(pyro_solver PUBLIC "${PROJECT_SOURCE_DIR}")

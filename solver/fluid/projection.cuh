@@ -235,15 +235,21 @@ namespace pyro {
         auto project(Cells cells, Faces faces, Rhs& rhs, Field& phi, const Iteration& solver, typename Iteration::Work work, Output output, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
             if constexpr (prediction == FacePrediction::Provided) boundary.prepare_faces(faces, values, stream);
             else reconstruct_faces<detail::Defect::Reconstruct>(cells, faces, values, stream, nullptr);
-            const auto& op = solver.matrix();
-            build_rhs(op, faces, rhs.write_view(), values, stream, target);
-            const auto report = solver.template solve<guess>(rhs.read_view(), phi, work, output, stream);
-            if constexpr (!Iteration::fixed)
-                if (solve_failed(report.status)) return report;
             const auto status = [&] {
-                if constexpr (Iteration::fixed) return &report->status;
+                if constexpr (Iteration::fixed) return &output->status;
                 else return nullptr;
             }();
+            return project_prepared(cells, faces, rhs.write_view(), phi, solver, work, output, values, target, stream, guess, status);
+        }
+
+        template <typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, true> Write, typename Field, typename Iteration, typename Output, detail::ProjectionTarget<Domain> Target, typename Status>
+        auto project_prepared(Cells cells, Faces faces, Write destination, Field& phi, const Iteration& solver, typename Iteration::Work work, Output output, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream, InitialGuess guess, Status status) const {
+            const auto& op = solver.matrix();
+            build_rhs(op, faces, destination, values, stream, target);
+            const typename Write::FieldType::ReadView rhs{{destination.memory.data}};
+            const auto report = guess == InitialGuess::Zero ? solver.template solve<InitialGuess::Zero>(rhs, phi, work, output, stream) : solver.template solve<InitialGuess::Existing>(rhs, phi, work, output, stream);
+            if constexpr (!Iteration::fixed)
+                if (solve_failed(report.status)) return report;
             if constexpr (std::is_null_pointer_v<Cells>) correct_faces(op, faces, phi.read_view(), values, stream, status);
             else correct_cells(op, cells, faces, phi.read_view(), values, stream, status);
             return report;
