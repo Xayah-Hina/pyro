@@ -32,7 +32,6 @@ add_library(pyro_solver STATIC
 
         solver/grid/types.cuh
         solver/grid/grid.cuh
-        solver/grid/presets.cuh
         solver/grid/field.cuh
         solver/grid/vector_field.cuh
         solver/grid/control_volume.cuh
@@ -40,16 +39,16 @@ add_library(pyro_solver STATIC
         solver/grid/boundary.cu
 
         solver/numerics/types.cuh
-        solver/numerics/interpolation.cuh
         solver/numerics/sampling.cuh
         solver/numerics/transfer.cuh
         solver/numerics/reconstruction.cuh
         solver/numerics/difference.cuh
         solver/numerics/differential_operators.cuh
 
+        solver/numerics/linear/system.cuh
         solver/numerics/linear/poisson.cuh
         solver/numerics/linear/helmholtz.cuh
-        solver/numerics/linear/mean.cuh
+        solver/numerics/linear/nullspace.cuh
         solver/numerics/linear/relaxation.cuh
         solver/numerics/linear/intergrid.cuh
         solver/numerics/linear/multigrid.cuh
@@ -62,23 +61,21 @@ add_library(pyro_solver STATIC
         solver/fluid/advection_boundary.cuh
         solver/fluid/advection.cuh
         solver/fluid/flux.cuh
-        solver/fluid/projection_boundary.cuh
+        solver/fluid/face_prediction.cuh
         solver/fluid/projection.cuh
         solver/fluid/diffusion.cuh
         solver/fluid/source_region.cuh
         solver/fluid/source.cuh
         solver/fluid/force.cuh
-        solver/fluid/buoyancy.cuh
-        solver/fluid/confinement.cuh
 
         solver/step/types.cuh
         solver/step/state.cuh
         solver/step/execution.cuh
         solver/step/adaptive_step.cuh
-        solver/step/velocity.cuh
-        solver/step/forces.cuh
-        solver/step/pressure.cuh
-        solver/step/fields.cuh
+        solver/step/velocity_stage.cuh
+        solver/step/force_stage.cuh
+        solver/step/pressure_stage.cuh
+        solver/step/field_stage.cuh
 
         solver/step.cuh
         solver/simulation.cuh)

@@ -20,8 +20,7 @@ namespace pyro {
 
     template <typename Lattice>
     struct ControlVolume {
-        static constexpr auto site = Lattice::location;
-
+        static constexpr auto site         = Lattice::location;
         static constexpr auto n            = Lattice::active_box.extent;
         static constexpr unsigned count    = Lattice::active_box.size();
         static constexpr std::size_t bytes = cuda::round_up(count * sizeof(float), 16);

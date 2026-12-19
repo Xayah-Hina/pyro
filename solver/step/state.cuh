@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_STEP_STATE_CUH
 #define PYRO_SOLVER_STEP_STATE_CUH
 #include "solver/fluid/advection_boundary.cuh"
+#include "solver/fluid/face_prediction.cuh"
 #include "solver/fluid/integration.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
@@ -9,6 +10,7 @@
 #include <cuda/memory_pool>
 #include <cuda/stream>
 #include <optional>
+#include <type_traits>
 
 namespace pyro {
     struct StepTime {
@@ -32,20 +34,28 @@ namespace pyro {
         inline constexpr int split_slot        = 3;
     }
 
-    template <typename FieldType, bool staged>
+    template <typename FieldType, bool staged = false>
     struct FieldState {
         using Field                         = FieldType;
         static constexpr bool stage_coupled = staged;
 
         FieldType slots[2];
-        std::optional<FieldType> middle, half;
+        std::optional<FieldType> intermediate, split;
         AdvectionValues<typename FieldType::Value> exterior{};
 
         FieldState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : slots{{stream, pool}, {stream, pool}} {}
 
-        FieldType& operator[](int i) { return i == detail::intermediate_slot ? *middle : slots[i]; }
-        const FieldType& operator[](int i) const { return i == detail::intermediate_slot ? *middle : slots[i]; }
+        FieldType& operator[](int slot) {
+            if (slot == detail::split_slot) return *split;
+            if (slot == detail::intermediate_slot) return *intermediate;
+            return slots[slot];
+        }
+        const FieldType& operator[](int slot) const {
+            if (slot == detail::split_slot) return *split;
+            if (slot == detail::intermediate_slot) return *intermediate;
+            return slots[slot];
+        }
     };
 
     template <typename Slots>
@@ -59,66 +69,75 @@ namespace pyro {
         auto transport_input(const Slots& fields, int current, int stage) {
             const int slot = StageField<Slots> && stage != split_slot ? stage : current;
             if constexpr (ManagedField<Slots>)
-                if (slot == current && fields.half) return fields.half->read_view();
+                if (slot == current && fields.split) return fields.split->read_view();
             return fields[slot].read_view();
         }
+
+        template <typename Cells, typename Faces>
+        struct CellSlot {
+            Cells velocity;
+            Faces faces;
+
+            CellSlot(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+                : velocity(stream, pool),
+                  faces(stream, pool) {}
+        };
+
+        template <typename Cells>
+        struct CellSlot<Cells, void> {
+            Cells velocity;
+            BoundaryValues<float> normal{};
+
+            CellSlot(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+                : velocity(stream, pool) {}
+        };
     }
 
-    template <typename Faces>
-        requires (Faces::vector_layout == VectorLayout::MAC)
-    struct MacState {
-        using Domain              = typename Faces::Domain;
-        using Velocity            = Faces;
-        using FaceVelocity        = Faces;
-        static constexpr bool mac = true;
+    template <typename Vector, typename Faces = void>
+        requires ((Vector::vector_layout == VectorLayout::MAC && std::is_void_v<Faces>) || (Vector::vector_layout == VectorLayout::Cell && (std::is_void_v<Faces> || (Faces::vector_layout == VectorLayout::MAC && std::same_as<typename Vector::Domain, typename Faces::Domain>) )))
+    struct VelocityState {
+        using Domain                              = typename Vector::Domain;
+        using Velocity                            = Vector;
+        using Carrier                             = std::conditional_t<std::is_void_v<Faces>, Vector, Faces>;
+        static constexpr auto arrangement         = Vector::vector_layout == VectorLayout::MAC ? GridArrangement::MAC : std::is_void_v<Faces> ? GridArrangement::CellVertex : GridArrangement::CellFace;
+        static constexpr bool has_auxiliary_faces = arrangement == GridArrangement::CellFace;
+        using Slot                                = std::conditional_t<arrangement == GridArrangement::MAC, Vector, detail::CellSlot<Vector, Faces>>;
 
-        Faces face[2];
-        std::optional<Faces> intermediate_faces, split_faces;
+        Slot slots[2];
+        std::optional<Slot> intermediate, split;
         int current{};
+        const FacePrediction face_prediction = FacePrediction::Reconstruct;
 
-        MacState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            : face{{stream, pool}, {stream, pool}} {}
+        VelocityState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            requires (!has_auxiliary_faces)
+            : slots{{stream, pool}, {stream, pool}} {}
+        VelocityState(FacePrediction prediction, cuda::stream_ref stream, cuda::device_memory_pool& pool)
+            requires has_auxiliary_faces
+            : slots{{stream, pool}, {stream, pool}},
+              face_prediction(prediction) {}
 
-        Faces& faces(int slot) {
-            if (slot == detail::split_slot) return *split_faces;
-            if (slot == detail::intermediate_slot) return *intermediate_faces;
-            return face[slot];
+        Slot& operator[](int slot) {
+            if (slot == detail::split_slot) return *split;
+            if (slot == detail::intermediate_slot) return *intermediate;
+            return slots[slot];
         }
 
-        Faces& velocity(int slot) { return faces(slot); }
-    };
-
-    template <typename Cells, typename Faces>
-        requires (Cells::vector_layout == VectorLayout::Cell && Faces::vector_layout == VectorLayout::MAC) && std::same_as<typename Cells::Domain, typename Faces::Domain>
-    struct CellState {
-        using Domain              = typename Cells::Domain;
-        using Velocity            = Cells;
-        using FaceVelocity        = Faces;
-        static constexpr bool mac = false;
-
-        const FacePrediction face_prediction;
-        Cells cell[2];
-        Faces face[2];
-        std::optional<Cells> intermediate_cells, split_cells;
-        std::optional<Faces> intermediate_faces, split_faces;
-        int current{};
-
-        CellState(FacePrediction face_prediction, cuda::stream_ref stream, cuda::device_memory_pool& pool)
-            : face_prediction(face_prediction),
-              cell{{stream, pool}, {stream, pool}},
-              face{{stream, pool}, {stream, pool}} {}
-
-        Faces& faces(int slot) {
-            if (slot == detail::split_slot) return *split_faces;
-            if (slot == detail::intermediate_slot) return *intermediate_faces;
-            return face[slot];
+        Vector& velocity(int slot) {
+            if constexpr (arrangement == GridArrangement::MAC) return (*this)[slot];
+            else return (*this)[slot].velocity;
         }
 
-        Cells& velocity(int slot) {
-            if (slot == detail::split_slot) return *split_cells;
-            if (slot == detail::intermediate_slot) return *intermediate_cells;
-            return cell[slot];
+        Carrier& carrier(int slot) {
+            if constexpr (has_auxiliary_faces) return (*this)[slot].faces;
+            else return velocity(slot);
         }
+
+        auto trace_velocity(int slot) {
+            if constexpr (arrangement == GridArrangement::CellVertex) return CellCarrier<typename Vector::ReadView>{velocity(slot).read_view(), (*this)[slot].normal};
+            else return carrier(slot).read_view();
+        }
+
+        bool advances_faces() const { return has_auxiliary_faces && face_prediction == FacePrediction::Independent; }
     };
 }
 #endif

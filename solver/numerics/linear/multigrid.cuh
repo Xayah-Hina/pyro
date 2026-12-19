@@ -1,11 +1,13 @@
 #ifndef PYRO_SOLVER_NUMERICS_LINEAR_MULTIGRID_CUH
 #define PYRO_SOLVER_NUMERICS_LINEAR_MULTIGRID_CUH
 #include "intergrid.cuh"
-#include "mean.cuh"
-#include "poisson.cuh"
+#include "nullspace.cuh"
 #include "relaxation.cuh"
+#include "solver/grid/boundary.cuh"
+#include "solver/grid/control_volume.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
+#include "system.cuh"
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -18,6 +20,28 @@
 
 namespace pyro {
     namespace detail {
+        template <typename Read>
+        struct SolutionStatus {
+            using Partial = unsigned;
+            Read solution;
+            bool preserve;
+
+            __device__ void accumulate(unsigned& invalid, unsigned i) const { invalid += !cuda::std::isfinite(solution.load(ControlVolume<typename Read::Lattice>::index(i))); }
+
+            __device__ void finish(unsigned invalid, SolveStatus& status) const {
+                if (!preserve || status == SolveStatus::Success) status = invalid ? SolveStatus::Breakdown : SolveStatus::Success;
+            }
+        };
+
+        template <bool zero>
+        struct InitializeSolution {
+            template <typename Matrix, typename Rhs, typename Write>
+            __device__ static void run(int3 p, Matrix op, Rhs rhs, Write dst) {
+                if (op.prescribed(p)) return dst.store(p, rhs.load(p));
+                if constexpr (zero) dst.store(p, 0.f);
+            }
+        };
+
         template <typename Domain, int level>
         struct CoarsePreset {
             static constexpr int ratio = 1 << level;
@@ -29,119 +53,126 @@ namespace pyro {
         };
     }
 
-    template <typename GridType, int levels, IntergridMethod interpolation, RelaxationMethod method, typename Coefficient, typename T, ColorMapping mapping>
-        requires (levels >= 2 && levels < 31) && (std::is_void_v<Coefficient> || std::same_as<Coefficient, float>) && (std::same_as<T, float> || std::same_as<T, double>) && (method != RelaxationMethod::Jacobi)
+    template <typename Matrix, int levels, typename T = double, IntergridMethod interpolation = IntergridMethod::Trilinear, RelaxationMethod method = RelaxationMethod::WeightedJacobi, ColorMapping mapping = ColorMapping::CompactX>
+        requires (levels >= 2 && levels < 31 && Matrix::constant_coefficient && method != RelaxationMethod::Jacobi) && (Matrix::site == Location::Cell || (method == RelaxationMethod::WeightedJacobi && interpolation == IntergridMethod::Trilinear))
     struct Multigrid {
-        using Domain               = GridType;
+        using Domain               = typename Matrix::Domain;
         using Smoother             = Relaxation<method>;
-        static constexpr auto site = Location::Cell;
-
+        static constexpr auto site = Matrix::site;
         template <int level>
         using Level = std::conditional_t<level == 0, Domain, Grid<detail::CoarsePreset<Domain, level>>>;
-
         template <int level>
-        using Operator = PoissonOperator<Level<level>, Coefficient>;
-
+        using Operator = typename Matrix::template Rebind<Level<level>>;
         template <int level>
-        using Cell = Field<Level<level>, FP32, Location::Cell, Storage::Linear, NoGhost>;
-
+        using Vector = typename Operator<level>::Vector;
         template <int level>
-        using Mean = CellMean<Level<level>, T, 256, 4096>;
-
+        using Modes                = typename Operator<level>::template Nullspace<T, 256, 4096>;
         static constexpr int ratio = 1 << (levels - 1);
         static_assert(Domain::resolution.x % ratio == 0 && Domain::resolution.y % ratio == 0 && Domain::resolution.z % ratio == 0);
 
         struct Smoothing {
             int sweeps       = 2;
             int coarse_steps = Smoother::jacobi ? 32 : 16;
-            float omega      = method == RelaxationMethod::WeightedJacobi ? 2.f / 3.f : 1.f;
+            float omega      = method == RelaxationMethod::WeightedJacobi ? Matrix::jacobi_weight : 1.f;
         };
 
-        struct Workspace;
+        struct Workspace {
+            static constexpr std::size_t alignment = 128;
+            static constexpr auto offsets          = []<std::size_t... i>(std::index_sequence<i...>) {
+                constexpr std::array sizes{Vector<static_cast<int>(i)>::active_box.size()...};
+                std::array<std::size_t, levels + 1> result{};
+                for (int l = 0; l < levels; ++l) result[l + 1] = result[l] + (l ? 3 : 1) * cuda::round_up(sizes[l] * sizeof(float), alignment);
+                return result;
+            }(std::make_index_sequence<levels>{});
+            static constexpr std::size_t scratch_bytes = Modes<0>::scratch_bytes;
+            static constexpr std::size_t byte_count    = offsets.back() + scratch_bytes + 2 * sizeof(T);
 
-        const Operator<0> op;
+            std::byte* storage;
+            std::byte* scratch;
+            T* rhs_mean;
+            T* mean;
+            explicit Workspace(std::byte* storage)
+                : storage(storage),
+                  scratch(storage + offsets.back()),
+                  rhs_mean(reinterpret_cast<T*>(scratch + scratch_bytes)),
+                  mean(rhs_mean + 1) {}
+        };
+
+        const Matrix op;
         const Smoothing smoothing;
 
-        constexpr explicit Multigrid(const BoundaryConditions& conditions, Smoothing smoothing)
-            requires std::is_void_v<Coefficient>
-            : op(conditions),
+        template <typename... Coefficient>
+        constexpr Multigrid(const BoundaryConditions& conditions, Smoothing smoothing = {}, Coefficient... coefficient)
+            : op(conditions, coefficient...),
               smoothing(smoothing),
-              coarse(make_coarse(conditions, typename Operator<0>::Beta{}, std::make_index_sequence<levels - 1>{})) {}
+              coarse(make_coarse(conditions, std::make_index_sequence<levels - 1>{}, coefficient...)) {}
 
-        constexpr Multigrid(const BoundaryConditions& conditions, float beta, Smoothing smoothing)
-            requires std::same_as<Coefficient, float>
-            : op(conditions, beta),
-              smoothing(smoothing),
-              coarse(make_coarse(conditions, beta, std::make_index_sequence<levels - 1>{})) {}
-
-        template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
+        template <InitialGuess guess, detail::LinearVector<Domain, site, false> Rhs, detail::LinearSolution<Matrix> FieldType>
         void solve(Rhs rhs, FieldType& solution, Workspace work, int cycles, SolveStatus* status, cuda::stream_ref stream) const {
             constexpr bool zero = guess == InitialGuess::Zero;
             const auto dst      = solution.write_view();
-            if constexpr (zero)
-                if (cycles == 0) solution.fill(0.f, stream);
-            if (op.has_constant_nullspace) {
-                if constexpr (!zero) Mean<0>::remove(dst, work.mean, work.scratch, stream, nullptr);
-                Mean<0>::compute(rhs, work.rhs_mean, work.scratch, stream, nullptr);
+            if (!cycles) {
+                if constexpr (requires { op.prescribed(int3{}); }) ControlVolume<Vector<0>>::template launch<detail::InitializeSolution<zero>>(stream, op, rhs, dst);
+                else if constexpr (zero) solution.fill(0.f, stream);
+            }
+            if (op.singular()) {
+                if constexpr (Modes<0>::constant_only) {
+                    if constexpr (!zero) Modes<0>::project_solution(dst, work.mean, work.scratch, stream, nullptr);
+                    Modes<0>::project_residual(rhs, work.rhs_mean, work.scratch, stream, status);
+                } else if constexpr (!zero) Modes<0>::project_solution(op, dst, work.scratch, stream);
             }
             for (int i = 0; i < cycles; ++i) {
                 if (zero && i == 0) fine_cycle<true>(rhs, dst, work, stream, nullptr);
                 else fine_cycle<false>(rhs, dst, work, stream, nullptr);
             }
-            Mean<0>::Reduce::template apply<false>(SolutionStatus<decltype(solution.read_view())>{solution.read_view()}, status, work.scratch, stream, nullptr);
+            using Reduce = TransformReduce<Vector<0>::active_box.size(), 256, 4096>;
+            Reduce::template apply<false>(detail::SolutionStatus<decltype(solution.read_view())>{solution.read_view(), Modes<0>::constant_only && op.singular()}, status, work.storage, stream, nullptr);
+            if constexpr (!Modes<0>::constant_only)
+                if (op.singular()) Modes<0>::project_solution(op, dst, work.scratch, stream, rhs, status);
         }
 
-        template <detail::PoissonCell<Domain, false> Rhs, detail::PoissonCell<Domain, true> Write, typename Guard>
-        void apply_preconditioner(Rhs residual, Write correction, Workspace work, cuda::stream_ref stream, Guard enabled) const {
-            if (op.has_constant_nullspace) Mean<0>::compute(residual, work.rhs_mean, work.scratch, stream, enabled);
+        template <detail::LinearVector<Domain, site, false> Rhs, detail::LinearVector<Domain, site, true> Write>
+        void apply_preconditioner(Rhs residual, Write correction, Workspace work, cuda::stream_ref stream, auto enabled) const {
+            if constexpr (Modes<0>::constant_only)
+                if (op.singular()) Modes<0>::compute(residual, work.rhs_mean, work.scratch, stream, enabled);
             fine_cycle<true>(residual, correction, work, stream, enabled);
         }
 
-        template <detail::PoissonCell<Domain, false> Rhs, typename Outer, detail::PoissonCell<Domain, true> Write, typename Guard>
-        void apply_preconditioner(detail::ProjectedRhs<Rhs, Outer> residual, Write correction, Workspace work, cuda::stream_ref stream, Guard enabled) const {
+        template <typename Rhs, typename Outer, typename Write>
+            requires (Modes<0>::constant_only)
+        void apply_preconditioner(detail::MeanFreeRhs<Rhs, Outer> residual, Write correction, Workspace work, cuda::stream_ref stream, auto enabled) const {
             cycle<0, true, true, true>(op, residual, correction, work, stream, enabled);
         }
 
     private:
-        template <typename Read>
-        struct SolutionStatus {
-            using Partial = unsigned;
-            Read solution;
-
-            __device__ void accumulate(unsigned& invalid, unsigned i) const { invalid += !cuda::std::isfinite(solution.load(Mean<0>::index(i))); }
-
-            __device__ void finish(unsigned invalid, SolveStatus& status) const { status = invalid ? SolveStatus::Breakdown : SolveStatus::Success; }
-        };
-
         template <int level>
         struct CoarseLevel {
             Operator<level> op;
-            Intergrid<Level<level - 1>, Level<level>, interpolation> transfer;
-
-            constexpr CoarseLevel(const BoundaryConditions& conditions, typename Operator<0>::Beta beta)
-                : op(conditions, beta),
-                  transfer(conditions) {}
+            Intergrid<Level<level - 1>, Level<level>, interpolation, site> transfer;
+            template <typename... Coefficient>
+            constexpr CoarseLevel(const BoundaryConditions& bc, Coefficient... coefficient)
+                : op(bc, coefficient...),
+                  transfer(bc) {}
         };
-
-        template <std::size_t... i>
-        static constexpr auto make_coarse(const BoundaryConditions& conditions, typename Operator<0>::Beta beta, std::index_sequence<i...>) {
-            return std::tuple{CoarseLevel<static_cast<int>(i) + 1>{conditions, beta}...};
+        template <std::size_t... i, typename... Coefficient>
+        static constexpr auto make_coarse(const BoundaryConditions& bc, std::index_sequence<i...>, Coefficient... coefficient) -> std::tuple<CoarseLevel<static_cast<int>(i) + 1>...> {
+            return {CoarseLevel<static_cast<int>(i) + 1>(bc, coefficient...)...};
         }
+        const decltype(make_coarse({}, std::make_index_sequence<levels - 1>{})) coarse;
 
-        const decltype(make_coarse({}, typename Operator<0>::Beta{}, std::make_index_sequence<levels - 1>{})) coarse;
-
-        template <bool zero, typename Rhs, typename Write, typename Guard>
-        void fine_cycle(Rhs rhs, Write solution, Workspace work, cuda::stream_ref stream, Guard enabled) const {
-            if (op.has_constant_nullspace) cycle<0, zero, true, false>(op, detail::ProjectedRhs<Rhs, T>{rhs, work.rhs_mean}, solution, work, stream, enabled);
-            else cycle<0, zero, false, false>(op, rhs, solution, work, stream, enabled);
+        template <bool zero, typename Rhs, typename Write>
+        void fine_cycle(Rhs rhs, Write solution, Workspace work, cuda::stream_ref stream, auto enabled) const {
+            if constexpr (Modes<0>::constant_only)
+                if (op.singular()) return cycle<0, zero, true, false>(op, detail::MeanFreeRhs<Rhs, T>{rhs, work.rhs_mean}, solution, work, stream, enabled);
+            cycle<0, zero, false, false>(op, rhs, solution, work, stream, enabled);
         }
 
         template <int level, bool zero, bool projected, bool defer_projection, typename Rhs, typename Write, typename Guard>
         void cycle(const Operator<level>& matrix, Rhs rhs, Write solution, Workspace work, cuda::stream_ref stream, Guard enabled) const {
             const typename Write::FieldType::ReadView x{{solution.memory.data}};
             auto* temp = reinterpret_cast<float*>(work.storage + Workspace::offsets[level]);
-            const typename Cell<level>::WriteView buffer{{temp}};
-            const typename Cell<level>::ReadView saved{{temp}};
+            const typename Vector<level>::WriteView buffer{{temp}};
+            const typename Vector<level>::ReadView saved{{temp}};
             const auto smoother = [&] {
                 if constexpr (Smoother::weighted) return Smoother{smoothing.omega};
                 else return Smoother{};
@@ -171,16 +202,16 @@ namespace pyro {
                 sweep.template operator()<zero, SweepOrder::RedBlack>(false);
                 for (int i = 1; i < steps; ++i) sweep.template operator()<false, SweepOrder::RedBlack>(i & 1);
 
-                if constexpr (!projected || Mean<level + 1>::count > 1) {
+                if constexpr (!projected || Vector<level + 1>::active_box.size() > 1) {
                     const auto& child     = std::get<level>(coarse);
                     constexpr auto offset = Workspace::offsets[level + 1];
                     constexpr auto stride = (Workspace::offsets[level + 2] - offset) / 3;
                     auto* source          = reinterpret_cast<float*>(work.storage + offset + stride);
                     auto* error           = reinterpret_cast<float*>(work.storage + offset + 2 * stride);
-                    const typename Cell<level + 1>::WriteView restricted{{source}};
-                    const typename Cell<level + 1>::ReadView coarse_rhs{{source}};
-                    const typename Cell<level + 1>::WriteView correction{{error}};
-                    const typename Cell<level + 1>::ReadView coarse_error{{error}};
+                    const typename Vector<level + 1>::WriteView restricted{{source}};
+                    const typename Vector<level + 1>::ReadView coarse_rhs{{source}};
+                    const typename Vector<level + 1>::WriteView correction{{error}};
+                    const typename Vector<level + 1>::ReadView coarse_error{{error}};
                     const bool in_buffer = Smoother::jacobi && (steps & 1);
                     if (in_buffer) {
                         matrix.residual(saved, rhs, solution, stream, enabled);
@@ -189,7 +220,10 @@ namespace pyro {
                         matrix.residual(x, rhs, buffer, stream, enabled);
                         child.transfer.restrict_residual(saved, restricted, stream, enabled);
                     }
-                    if constexpr (projected) Mean<level + 1>::remove(restricted, work.mean, work.scratch, stream, enabled);
+                    if constexpr (projected) Modes<level + 1>::project_solution(restricted, work.mean, work.scratch, stream, enabled);
+                    else if constexpr (!Modes<0>::constant_only) {
+                        if (child.op.singular()) Modes<level + 1>::project_residual(child.op, restricted, work.scratch, stream, nullptr, nullptr, enabled);
+                    }
                     cycle<level + 1, true, projected, false>(child.op, coarse_rhs, correction, work, stream, enabled);
 
                     if (in_buffer) child.transfer.prolong_add(coarse_error, saved, buffer, stream, enabled);
@@ -197,38 +231,11 @@ namespace pyro {
                 }
                 for (int i = steps; i > 0; --i) sweep.template operator()<false, SweepOrder::BlackRed>(i & 1);
             }
-            if constexpr (projected && !defer_projection) Mean<level>::remove(solution, work.mean, work.scratch, stream, enabled);
-        }
-    };
-
-    template <typename GridType, int levels, IntergridMethod interpolation, RelaxationMethod method, typename Coefficient, typename T, ColorMapping mapping>
-        requires (levels >= 2 && levels < 31) && (std::is_void_v<Coefficient> || std::same_as<Coefficient, float>) && (std::same_as<T, float> || std::same_as<T, double>) && (method != RelaxationMethod::Jacobi)
-    struct Multigrid<GridType, levels, interpolation, method, Coefficient, T, mapping>::Workspace {
-        static constexpr std::size_t alignment                       = 128;
-        static constexpr std::array<std::size_t, levels + 1> offsets = [] {
-            std::array<std::size_t, levels + 1> result{};
-            std::size_t bytes = Mean<0>::count * sizeof(float);
-            for (int i = 0; i < levels; ++i) {
-                const auto stride = cuda::round_up(bytes, alignment);
-                result[i + 1]     = result[i] + (i == 0 ? 1 : 3) * stride;
-                bytes /= 8;
+            if constexpr (projected && !defer_projection) Modes<level>::project_solution(solution, work.mean, work.scratch, stream, enabled);
+            else if constexpr (level > 0 && !Modes<0>::constant_only) {
+                if (matrix.singular()) Modes<level>::project_solution(matrix, solution, work.scratch, stream, nullptr, nullptr, enabled);
             }
-            return result;
-        }();
-        static constexpr std::size_t vector_bytes  = offsets.back();
-        static constexpr std::size_t scratch_bytes = Mean<0>::scratch_bytes;
-        static constexpr std::size_t byte_count    = vector_bytes + scratch_bytes + 2 * sizeof(T);
-
-        std::byte* storage;
-        std::byte* scratch;
-        T* rhs_mean;
-        T* mean;
-
-        explicit Workspace(std::byte* storage)
-            : storage(storage),
-              scratch(storage + vector_bytes),
-              rhs_mean(reinterpret_cast<T*>(scratch + scratch_bytes)),
-              mean(rhs_mean + 1) {}
+        }
     };
 }
 #endif

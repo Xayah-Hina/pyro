@@ -78,7 +78,6 @@ namespace pyro {
             static constexpr std::size_t offset = 0;
 
             __device__ static int word(int3 i) { return (i.x >> 5) + words_per_row * (i.y + n.y * i.z); }
-
             __device__ static bool test(const unsigned* bits, int3 i) { return (bits[word(i)] & (1u << (i.x & 31))) != 0; }
         };
 

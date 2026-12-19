@@ -36,7 +36,6 @@ namespace pyro {
         static constexpr std::size_t bytes = cuda::round_up(sizeof(float) * shape.x * shape.y * shape.z, 16);
 
         __device__ static int offset(int3 p) { return p.x + shape.x * (p.y + shape.y * p.z); }
-
         __device__ static int3 right(int3 p) { return ControlVolume<Lattice>::template shift<axis>(p, 1); }
 
         template <typename Faces>
@@ -68,14 +67,15 @@ namespace pyro {
     struct Flux {
         static constexpr auto limiting = limit;
 
-        template <typename Lattice>
+        template <typename Lattice, Integration method = Integration::Euler>
         struct Workspace {
             static constexpr auto x                 = Interface<Lattice, Axis::X>::bytes;
             static constexpr auto y                 = Interface<Lattice, Axis::Y>::bytes;
             static constexpr auto z                 = Interface<Lattice, Axis::Z>::bytes;
             static constexpr std::size_t flux_bytes = storage == FluxStorage::Stored ? x + y + z : 0;
             static constexpr std::size_t alignment  = alignof(float2);
-            static constexpr std::size_t byte_count = flux_bytes + (limit == FluxLimit::None ? 0 : 2 * ControlVolume<Lattice>::bytes);
+            static constexpr std::size_t temporary  = method == Integration::Euler ? 0 : ControlVolume<Lattice>::bytes;
+            static constexpr std::size_t byte_count = temporary + flux_bytes + (limit == FluxLimit::None ? 0 : 2 * ControlVolume<Lattice>::bytes);
 
             std::byte* data;
 
@@ -234,11 +234,6 @@ namespace pyro {
             ControlVolume<typename Read::Lattice>::template launch<Update>(stream, op, initial, dst, stage, dt);
         }
 
-        template <Integration method, typename Lattice>
-        static constexpr std::size_t byte_count() {
-            return Workspace<Lattice>::byte_count + (method == Integration::Euler ? 0 : ControlVolume<Lattice>::bytes);
-        }
-
         template <Integration method, typename Read, typename Write, typename Faces>
         static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary) {
             static_assert(limit == FluxLimit::None || method != Integration::Midpoint);
@@ -250,7 +245,7 @@ namespace pyro {
             if constexpr (count == 1) apply(src, src, dst, faces, StageCoefficients::at(method, 0), dt, scratch, stream, bc(0), 0.f);
             else {
                 typename ControlVolume<typename Read::Lattice>::Scalar::WriteView temp{{reinterpret_cast<float*>(scratch)}};
-                auto* work = scratch + ControlVolume<typename Read::Lattice>::bytes;
+                auto* work = scratch + Workspace<typename Read::Lattice, method>::temporary;
                 if constexpr (count == 3) apply(src, src, dst, faces, StageCoefficients::at(method, 0), dt, work, stream, bc(0), 0.f);
                 if constexpr (count == 3) apply(src, dst, temp, faces, StageCoefficients::at(method, 1), dt, work, stream, bc(1), 0.f);
                 else apply(src, src, temp, faces, StageCoefficients::at(method, 0), dt, work, stream, bc(0), 0.f);
@@ -265,10 +260,7 @@ namespace pyro {
         using Op = Flux<scheme, slope, storage, FluxLimit::None, form>;
 
         template <typename Velocity>
-        static constexpr std::size_t byte_count() {
-            if constexpr (Velocity::is_packed) return Op::template Workspace<typename Velocity::Packed>::byte_count;
-            else return std::max({Op::template Workspace<typename Velocity::X>::byte_count, Op::template Workspace<typename Velocity::Y>::byte_count, Op::template Workspace<typename Velocity::Z>::byte_count});
-        }
+        using Workspace = ComponentWorkspace<Op, Velocity>;
 
         template <typename Old, typename Read, typename Write, typename Faces>
         static void apply(Old initial, Read src, Write dst, Faces faces, StageCoefficients stage, float dt, std::byte* scratch, cuda::stream_ref stream, const BoundaryValues<float3>& exterior, unsigned walls) {

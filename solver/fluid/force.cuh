@@ -1,84 +1,21 @@
 #ifndef PYRO_SOLVER_FLUID_FORCE_CUH
 #define PYRO_SOLVER_FLUID_FORCE_CUH
 #include "solver/core/block.cuh"
+#include "solver/grid/field.cuh"
 #include "solver/grid/types.cuh"
+#include "solver/numerics/difference.cuh"
+#include "solver/numerics/transfer.cuh"
 #include "source_region.cuh"
 #include "types.cuh"
+#include <cmath>
 #include <concepts>
+#include <cstddef>
 #include <cuda/launch>
 #include <cuda/stream>
+#include <optional>
 #include <type_traits>
 
 namespace pyro {
-    template <VelocityMode mode, typename Input, typename Mask>
-    struct VelocitySource {
-        Input value;
-        Mask mask  = 1.f;
-        float rate = 1.f;
-
-        template <Axis axis>
-        static constexpr bool acts_on = true;
-
-        template <typename Read>
-        struct Rate {
-            VelocitySource drive;
-            Read previous;
-
-            template <Axis axis>
-            static constexpr bool acts_on = true;
-
-            template <typename Lattice, Axis axis>
-            __device__ float apply(int3 index, float u, float dt) const {
-                const float old = [&] {
-                    if constexpr (!Read::FieldType::is_packed) return FieldAxis<Lattice, axis>::component(previous).load(index);
-                    else {
-                        const auto v = previous.load(index);
-                        return FieldAxis<Lattice, axis>::component(v);
-                    }
-                }();
-                const float w = detail::source_value<Lattice>(drive.mask, index);
-                if (w == 0.f) return u;
-                return fmaf(dt * drive.rate * w, drive.template target<Lattice, axis>(index) - old, u);
-            }
-        };
-
-        template <typename Read>
-        auto derivative(Read v) const
-            requires (mode == VelocityMode::Target)
-        {
-            return Rate<Read>{*this, v};
-        }
-
-        template <typename Lattice, Axis axis>
-        __device__ float apply(int3 index, float u, float dt) const {
-            const float w = detail::source_value<Lattice>(mask, index);
-            if (w == 0.f) return u;
-            const float desired = target<Lattice, axis>(index);
-            if constexpr (mode == VelocityMode::Acceleration) return fmaf(dt * w, desired, u);
-            if constexpr (mode == VelocityMode::Target) return fmaf(-expm1f(-rate * w * dt), desired - u, u);
-            if constexpr (mode == VelocityMode::Set) return w == 1.f ? desired : fmaf(w, desired - u, u);
-        }
-
-    private:
-        template <typename Lattice, Axis axis>
-        __device__ float target(int3 index) const {
-            if constexpr (std::same_as<std::remove_cv_t<Input>, float3>) return FieldAxis<Lattice, axis>::component(value);
-            else if constexpr (requires { typename Input::FieldType; }) {
-                static_assert(std::same_as<typename Lattice::Domain, typename Input::FieldType::Domain>);
-                if constexpr (!Input::FieldType::is_packed) return detail::source_value<Lattice>(FieldAxis<Lattice, axis>::component(value), index);
-                else {
-                    Boundary<float3> boundary{};
-                    constexpr auto clamp = Extension::Clamp;
-                    boundary.extension   = {clamp, clamp, clamp, clamp, clamp, clamp};
-                    return Transfer<2>::template component<axis, Lattice::location>(value, index, boundary, BoundaryValues<float3>{});
-                }
-            } else {
-                const auto v = value(Lattice::Domain::template index_to_world<Lattice::location>(index));
-                return FieldAxis<Lattice, axis>::component(v);
-            }
-        }
-    };
-
     namespace detail {
         template <Axis axis, typename Write, typename... Terms>
         __global__ void apply_forces(Block3D::Config config, Write target, IndexBox box, float dt, Terms... terms) {
@@ -124,6 +61,156 @@ namespace pyro {
                 if constexpr (y) launch.template operator()<Axis::Y>(target.y);
                 if constexpr (z) launch.template operator()<Axis::Z>(target.z);
             }
+        }
+    };
+
+    template <BuoyancyMode mode, ForceDirection direction>
+    struct Buoyancy {
+        float heat_lift, smoke_weight;
+        float3 up{0.f, 1.f, 0.f};
+
+        template <typename Smoke, typename Heat>
+        struct Sample {
+            Smoke smoke;
+            Heat temperature;
+            float heat_lift, smoke_weight;
+            float3 up;
+
+            template <Axis axis>
+            static constexpr bool acts_on = direction == ForceDirection::Vector || static_cast<int>(axis) == static_cast<int>(direction);
+
+            template <typename Lattice, Axis axis>
+            __device__ float apply(int3 index, float u, float dt) const {
+                float a = 0.f;
+                if constexpr (mode != BuoyancyMode::Smoke) a = heat_lift * detail::source_value<Lattice>(temperature, index);
+                if constexpr (mode != BuoyancyMode::Temperature) a = fmaf(-smoke_weight, detail::source_value<Lattice>(smoke, index), a);
+                if constexpr (direction == ForceDirection::Vector) a *= FieldAxis<Lattice, axis>::component(up);
+                return fmaf(dt, a, u);
+            }
+        };
+
+        template <typename Smoke, typename Heat>
+        auto bind(Smoke smoke, Heat temperature) const
+            requires (mode == BuoyancyMode::Combined)
+        {
+            static_assert(Smoke::Lattice::location == Location::Cell && Heat::Lattice::location == Location::Cell);
+            return Sample<Smoke, Heat>{smoke, temperature, heat_lift, smoke_weight, up};
+        }
+
+        template <typename Scalar>
+        auto bind(Scalar field) const
+            requires (mode != BuoyancyMode::Combined)
+        {
+            static_assert(Scalar::Lattice::location == Location::Cell);
+            if constexpr (mode == BuoyancyMode::Temperature) return Sample<std::nullptr_t, Scalar>{nullptr, field, heat_lift, smoke_weight, up};
+            else return Sample<Scalar, std::nullptr_t>{field, nullptr, heat_lift, smoke_weight, up};
+        }
+    };
+
+    enum struct VorticityStorage : unsigned char { Cached, Recomputed };
+
+    namespace detail {
+        template <VorticityStorage storage, typename Carrier>
+        struct ConfinementField {
+            static constexpr bool cached = storage == VorticityStorage::Cached;
+            using Cell                   = Field<typename Carrier::FieldType::Domain, std::conditional_t<cached, FP32x4, FP32>, Location::Cell, Storage::Linear, NoGhost>;
+
+            Carrier velocity;
+            typename Cell::WriteView data;
+            float strength, epsilon;
+
+            template <Axis axis>
+            static constexpr bool acts_on = true;
+
+            template <Axis axis>
+            __device__ static int3 cell(int3 p) {
+                int& i = FieldAxis<Cell, axis>::component(p);
+                i      = min(max(i, 0), FieldAxis<Cell, axis>::length - 1);
+                return p;
+            }
+
+            __device__ float3 curl(int3 index) const {
+                const auto slope = [&]<Axis axis, Axis component>() {
+                    return Difference<2>::template first<Placement::Collocated, false>(
+                        [&](int delta) {
+                            int3 p = index;
+                            FieldAxis<Cell, axis>::component(p) += delta;
+                            const int3 q = cell<axis>(p);
+                            if constexpr (Carrier::FieldType::vector_layout == VectorLayout::Cell) {
+                                const auto v = velocity.load(q);
+                                return FieldAxis<Cell, component>::component(v);
+                            } else return Transfer<2>::template component<component, Location::Cell>(velocity, q);
+                        },
+                        1.f / FieldAxis<Cell, axis>::spacing);
+                };
+                return {slope.template operator()<Axis::Y, Axis::Z>() - slope.template operator()<Axis::Z, Axis::Y>(), slope.template operator()<Axis::Z, Axis::X>() - slope.template operator()<Axis::X, Axis::Z>(), slope.template operator()<Axis::X, Axis::Y>() - slope.template operator()<Axis::Y, Axis::X>()};
+            }
+
+            __device__ float3 acceleration(int3 index) const {
+                const auto derivative = [&]<Axis axis>() {
+                    return Difference<2>::template first<Placement::Collocated, false>(
+                        [&](int delta) {
+                            int3 p = index;
+                            FieldAxis<Cell, axis>::component(p) += delta;
+                            if constexpr (cached) return data.load(cell<axis>(p)).w;
+                            else return data.load(cell<axis>(p));
+                        },
+                        1.f / FieldAxis<Cell, axis>::spacing);
+                };
+                const float x     = derivative.template operator()<Axis::X>();
+                const float y     = derivative.template operator()<Axis::Y>();
+                const float z     = derivative.template operator()<Axis::Z>();
+                const float scale = strength / (sqrtf(x * x + y * y + z * z) + epsilon);
+                const auto w      = [&] {
+                    if constexpr (cached) {
+                        const auto v = data.load(index);
+                        return float3{v.x, v.y, v.z};
+                    } else return curl(index);
+                }();
+                return {scale * (y * w.z - z * w.y), scale * (z * w.x - x * w.z), scale * (x * w.y - y * w.x)};
+            }
+
+            template <typename Lattice, Axis axis>
+            __device__ float apply(int3 index, float u, float dt) const {
+                const float a = Transfer<2>::template stencil<Location::Cell, Lattice::location>(index, [&](int3 p) {
+                    const auto value = acceleration(cell<axis>(p));
+                    return FieldAxis<Cell, axis>::component(value);
+                });
+                return fmaf(dt, a, u);
+            }
+        };
+
+        template <typename FieldType>
+        __global__ void compute_vorticity(Block3D::Config config, FieldType field) {
+            int3 index;
+            if (!source_index(config, FieldType::Cell::active_box, index)) return;
+            const auto w          = field.curl(index);
+            const float magnitude = sqrtf(w.x * w.x + w.y * w.y + w.z * w.z);
+            if constexpr (FieldType::cached) field.data.store(index, {w.x, w.y, w.z, magnitude});
+            else field.data.store(index, magnitude);
+        }
+    }
+
+    template <VorticityStorage storage>
+    struct Confinement {
+        float strength;
+        float epsilon = 1.e-6f;
+        std::optional<float> reference_length{};
+
+        template <typename Carrier>
+        struct Workspace {
+            using Cell                              = typename detail::ConfinementField<storage, Carrier>::Cell;
+            static constexpr std::size_t alignment  = alignof(typename Cell::Format::Element);
+            static constexpr std::size_t byte_count = Cell::Memory::byte_count;
+        };
+
+        template <typename Carrier>
+        auto prepare(Carrier velocity, std::byte* workspace, cuda::stream_ref stream) const {
+            constexpr auto config = Block3D::config(Carrier::FieldType::Domain::resolution);
+            const float h         = reference_length.value_or(Carrier::FieldType::Domain::isotropic ? Carrier::FieldType::Domain::spacing.x : std::cbrt(Carrier::FieldType::Domain::cell_volume));
+            detail::ConfinementField<storage, Carrier> sample{velocity, {{reinterpret_cast<typename detail::ConfinementField<storage, Carrier>::Cell::Format::Element*>(workspace)}}, strength * h, epsilon};
+            cuda::launch(stream, config, detail::compute_vorticity<decltype(sample)>, sample);
+            return sample;
         }
     };
 }

@@ -1,5 +1,6 @@
 #ifndef PYRO_SOLVER_SIMULATION_CUH
 #define PYRO_SOLVER_SIMULATION_CUH
+#include "fluid/types.cuh"
 #include "grid/types.cuh"
 #include <algorithm>
 #include <array>
@@ -35,7 +36,7 @@ namespace pyro {
     struct Simulation {
         cuda::stream_ref stream;
         DomainGeometry domain;
-        VectorLayout layout;
+        GridArrangement arrangement;
         Duration stop;
         const int& current;
         std::array<FieldView, 2> output;
@@ -55,7 +56,7 @@ namespace pyro {
             constexpr auto o = Solver::Domain::origin;
             constexpr auto e = Solver::Domain::physical_extent;
             auto& execution  = solver.execution;
-            Simulation simulation{execution.stream, {{n.x, n.y, n.z}, {o.x, o.y, o.z}, {e.x, e.y, e.z}}, Solver::Velocity::vector_layout, stop, solver.state.current, execution.submitted};
+            Simulation simulation{execution.stream, {{n.x, n.y, n.z}, {o.x, o.y, o.z}, {e.x, e.y, e.z}}, Solver::arrangement, stop, solver.state.current, execution.submitted};
 
             using F = typename Slots::Field;
             static_assert(std::same_as<typename F::Domain, typename Solver::Domain>);
@@ -86,7 +87,7 @@ namespace pyro {
                         if constexpr (std::invocable<Interval&, double, double>) return interval(time, remaining);
                         else return interval;
                     }();
-                    const auto dt             = static_cast<float>(std::min(double(requested), remaining));
+                    const auto dt = static_cast<float>(std::min(double(requested), remaining));
                     solver.advance({time, dt}, boundary, target);
                     time = !steps && dt == static_cast<float>(remaining) ? end : time + dt;
                 }
@@ -97,10 +98,10 @@ namespace pyro {
         }
 
     private:
-        Simulation(cuda::stream_ref stream, DomainGeometry domain, VectorLayout layout, Duration stop, const int& current, const std::uint64_t& step)
+        Simulation(cuda::stream_ref stream, DomainGeometry domain, GridArrangement arrangement, Duration stop, const int& current, const std::uint64_t& step)
             : stream(stream),
               domain(domain),
-              layout(layout),
+              arrangement(arrangement),
               stop(stop),
               current(current),
               step(step) {}

@@ -1,8 +1,9 @@
-#ifndef PYRO_SOLVER_STEP_VELOCITY_CUH
-#define PYRO_SOLVER_STEP_VELOCITY_CUH
+#ifndef PYRO_SOLVER_STEP_VELOCITY_STAGE_CUH
+#define PYRO_SOLVER_STEP_VELOCITY_STAGE_CUH
 #include "execution.cuh"
 #include "solver/fluid/advection.cuh"
 #include "solver/fluid/diffusion.cuh"
+#include "solver/fluid/face_prediction.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/integration.cuh"
 #include "solver/fluid/types.cuh"
@@ -16,9 +17,9 @@
 namespace pyro {
     template <typename State, Integration method>
     struct VelocityStage {
-        using Velocity            = typename State::Velocity;
-        using Faces               = typename State::FaceVelocity;
-        static constexpr bool mac = State::mac;
+        using Velocity                            = typename State::Velocity;
+        using Carrier                             = typename State::Carrier;
+        static constexpr bool has_auxiliary_faces = State::has_auxiliary_faces;
 
         State& state;
         const FlowConditions conditions;
@@ -28,6 +29,7 @@ namespace pyro {
         StepExecution& execution;
         std::size_t workspace_bytes{};
         std::optional<Splitting> split;
+        bool momentum{};
         float viscosity{};
         BoundaryValues<float> start_values{}, end_values{};
 
@@ -37,8 +39,27 @@ namespace pyro {
               boundary(flow),
               execution(execution) {
             if constexpr (method != Integration::Euler) {
-                state.intermediate_faces.emplace(execution.stream, execution.pool);
-                if constexpr (!mac) state.intermediate_cells.emplace(execution.stream, execution.pool);
+                state.intermediate.emplace(execution.stream, execution.pool);
+            }
+        }
+
+        // Prediction yields the primary velocity. Reconstruct the fluxes only
+        // after forces and viscosity have produced the final provisional field.
+        void prepare_projection(const StageInput& stage, const BoundaryValues<float>& values, bool initial = false) {
+            const auto slot = stage.output_slot;
+            if constexpr (State::arrangement == GridArrangement::CellVertex) {
+                state[slot].normal = boundary.velocity_values(values);
+            } else {
+                auto faces        = state.carrier(slot).write_view();
+                const auto stream = execution.stream;
+                if constexpr (!has_auxiliary_faces) boundary.prepare_faces(faces, values, stream);
+                else if (!initial && state.advances_faces()) boundary.prepare_faces(faces, values, stream);
+                else if (initial || state.face_prediction != FacePrediction::Incremental) reconstruct_faces<FaceReconstruction::Reconstruct>(state.velocity(slot).read_view(), faces, boundary, values, stream);
+                else if (stage.input_slot == slot) reconstruct_faces<FaceReconstruction::Restore>(state.velocity(slot).read_view(), faces, boundary, values, stream);
+                else {
+                    const auto history = FaceHistory{state.velocity(stage.base_slot).read_view(), state.velocity(stage.input_slot).read_view(), state.carrier(stage.base_slot).read_view(), state.carrier(stage.input_slot).read_view(), stage.scheme.blend};
+                    reconstruct_faces<FaceReconstruction::Increment>(state.velocity(slot).read_view(), faces, boundary, values, stream, history);
+                }
             }
         }
 
@@ -48,11 +69,11 @@ namespace pyro {
                 else if (stage.index == 0) exterior = {sample_exterior(stage.time.start), sample_exterior(stage.time.at(1.f))};
             }
             (this->*transport)(stage);
-            if constexpr (!mac)
-                if (state.face_prediction == FacePrediction::Independent) (this->*transport_faces)(stage);
+            if constexpr (has_auxiliary_faces)
+                if (state.advances_faces()) (this->*transport_faces)(stage);
         }
 
-        template <typename Op, typename Trace, Filter filter>
+        template <typename Op, typename Trace, Filter filter = Filter::Trilinear>
         void use_advection() {
             static_assert(method == Integration::Euler || method == Integration::Midpoint);
             constexpr bool reuse = requires { typename Op::template Workspace<Velocity, Velocity, true>; };
@@ -60,32 +81,33 @@ namespace pyro {
             transport            = &VelocityStage::advect<Op, Trace, filter, reuse, false>;
         }
 
-        template <typename Op, typename Trace, Filter filter>
-            requires (!mac)
+        template <typename Op, typename Trace, Filter filter = Filter::Trilinear>
+            requires (has_auxiliary_faces)
         void use_face_advection() {
             static_assert(method == Integration::Euler || method == Integration::Midpoint);
-            constexpr bool reuse = requires { typename Op::template Workspace<Faces, Faces, true>; };
-            workspace_bytes      = std::max(workspace_bytes, Op::template Workspace<Faces, Faces, reuse>::byte_count);
+            constexpr bool reuse = requires { typename Op::template Workspace<Carrier, Carrier, true>; };
+            workspace_bytes      = std::max(workspace_bytes, Op::template Workspace<Carrier, Carrier, reuse>::byte_count);
             transport_faces      = &VelocityStage::advect<Op, Trace, filter, reuse, true>;
         }
 
         template <typename Op>
+            requires (Carrier::vector_layout == VectorLayout::MAC)
         void use_momentum() {
             momentum        = true;
-            workspace_bytes = std::max(workspace_bytes, Op::template byte_count<Velocity>());
+            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<Velocity>::byte_count);
             transport       = &VelocityStage::momentum_step<Op, false>;
-            if constexpr (!mac)
-                if (state.face_prediction == FacePrediction::Independent) {
-                    workspace_bytes = std::max(workspace_bytes, Op::template byte_count<Faces>());
+            if constexpr (has_auxiliary_faces)
+                if (state.advances_faces()) {
+                    workspace_bytes = std::max(workspace_bytes, Op::template Workspace<Carrier>::byte_count);
                     transport_faces = &VelocityStage::momentum_step<Op, true>;
                 }
         }
 
         template <typename Op>
         void use_viscosity(float coefficient, std::optional<Splitting> splitting, int iterations) {
-            viscosity  = coefficient;
+            viscosity        = coefficient;
             this->iterations = iterations;
-            split      = splitting;
+            split            = splitting;
             if constexpr (!Op::implicit) {
                 rate = &VelocityStage::viscosity_rate<Op>;
                 if (!split) {
@@ -93,33 +115,31 @@ namespace pyro {
                     return;
                 }
             }
-            workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Velocity>());
-            if constexpr (!mac)
-                if (state.face_prediction == FacePrediction::Independent) workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Faces>());
+            workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template Workspace<Velocity>::byte_count);
+            if constexpr (has_auxiliary_faces)
+                if (state.advances_faces()) workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template Workspace<Carrier>::byte_count);
             if (split == Splitting::Strang) {
-                state.split_faces.emplace(execution.stream, execution.pool);
-                if constexpr (!mac) state.split_cells.emplace(execution.stream, execution.pool);
+                state.split.emplace(execution.stream, execution.pool);
             }
             diffuse = &VelocityStage::apply_viscosity<Op>;
         }
 
         float explicit_rate() const { return rate ? (this->*rate)() : 0.f; }
-
         bool stage_viscosity() const { return accumulate != nullptr; }
-
         void accumulate_viscosity(const StageInput& stage) { (this->*accumulate)(stage); }
-
         void diffuse_before(StepTime time) { (this->*diffuse)(state.current, detail::split_slot, -1, .5f * time.dt, 0.f, .5f); }
 
         void diffuse_after(int slot, int index, StepTime time) {
             const bool half = split == Splitting::Strang;
+            if constexpr (has_auxiliary_faces)
+                if (half && state.face_prediction == FacePrediction::Incremental) reconstruct_faces<FaceReconstruction::Save>(state.velocity(slot).read_view(), state.carrier(slot).write_view(), boundary, end_values, execution.stream);
             (this->*diffuse)(slot, slot, index, half ? .5f * time.dt : time.dt, half ? .5f : 0.f, 1.f);
         }
 
     private:
         void (VelocityStage::*accumulate)(const StageInput&){};
         void (VelocityStage::*diffuse)(int, int, int, float, float, float){};
-        bool momentum{};
+
         int iterations{};
         void (VelocityStage::*transport)(const StageInput&){};
         void (VelocityStage::*transport_faces)(const StageInput&){};
@@ -127,7 +147,7 @@ namespace pyro {
 
         template <bool face>
         auto& field(int slot) {
-            if constexpr (face) return state.faces(slot);
+            if constexpr (face) return state.carrier(slot);
             else return state.velocity(slot);
         }
 
@@ -135,7 +155,7 @@ namespace pyro {
         void advect(const StageInput& stage) {
             const auto src     = field<face>(stage.base_slot).read_view();
             const auto dst     = field<face>(stage.output_slot).write_view();
-            const auto carrier = state.faces(stage.input_slot).read_view();
+            const auto carrier = state.trace_velocity(stage.input_slot);
             const auto values  = method == Integration::Midpoint ? exterior.interval(0.f, stage.scheme.output_fraction) : exterior;
             if constexpr (Op::corrected) {
                 using F = typename decltype(dst)::FieldType;
@@ -146,7 +166,7 @@ namespace pyro {
 
         template <typename Op, bool face>
         void momentum_step(const StageInput& stage) {
-            Op::apply(field<face>(stage.base_slot).read_view(), field<face>(stage.input_slot).read_view(), field<face>(stage.output_slot).write_view(), state.faces(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, exterior.current, boundary.walls);
+            Op::apply(field<face>(stage.base_slot).read_view(), field<face>(stage.input_slot).read_view(), field<face>(stage.output_slot).write_view(), state.carrier(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, exterior.current, boundary.walls);
         }
 
         template <typename Op>
@@ -157,8 +177,8 @@ namespace pyro {
                 else return std::max({op.components[0].template explicit_rate<typename V::X>(), op.components[1].template explicit_rate<typename V::Y>(), op.components[2].template explicit_rate<typename V::Z>()});
             };
             const float primary = limit.template operator()<Velocity>();
-            if constexpr (!mac)
-                if (state.face_prediction == FacePrediction::Independent) return std::max(primary, limit.template operator()<Faces>());
+            if constexpr (has_auxiliary_faces)
+                if (state.advances_faces()) return std::max(primary, limit.template operator()<Carrier>());
             return primary;
         }
 
@@ -166,8 +186,8 @@ namespace pyro {
         void add_viscosity(const StageInput& stage) {
             const Viscosity<Op> op(viscosity, conditions, start_values, end_values);
             op.accumulate(state.velocity(stage.input_slot).read_view(), state.velocity(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
-            if constexpr (!mac)
-                if (state.face_prediction == FacePrediction::Independent) op.accumulate(state.faces(stage.input_slot).read_view(), state.faces(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
+            if constexpr (has_auxiliary_faces)
+                if (state.advances_faces()) op.accumulate(state.carrier(stage.input_slot).read_view(), state.carrier(stage.output_slot).write_view(), stage.dt(), stage.scheme.input_fraction, execution.stream);
         }
 
         template <typename Op>
@@ -176,9 +196,9 @@ namespace pyro {
             auto* status = execution.results.data();
             op.apply(state.velocity(input).read_view(), state.velocity(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, status, from, to);
             if constexpr (Op::implicit) execution.record_diffusion(StepOperation::Viscosity, index, 0);
-            if constexpr (!mac)
-                if (state.face_prediction == FacePrediction::Independent) {
-                    op.apply(state.faces(input).read_view(), state.faces(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, status, from, to);
+            if constexpr (has_auxiliary_faces)
+                if (state.advances_faces()) {
+                    op.apply(state.carrier(input).read_view(), state.carrier(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, status, from, to);
                     if constexpr (Op::implicit) execution.record_diffusion(StepOperation::FaceViscosity, index, 0);
                 }
         }

@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_FLUID_TRAJECTORY_CUH
 #define PYRO_SOLVER_FLUID_TRAJECTORY_CUH
 #include "solver/core/block.cuh"
+#include "solver/grid/boundary.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/sampling.cuh"
 #include "solver/numerics/types.cuh"
@@ -54,9 +55,18 @@ namespace pyro {
     template <typename Field>
     concept TrajectoryTexture = TrajectoryTextureLattice<typename Field::ReadView::Lattice> || TrajectoryTextureLattice<typename Field::X>;
 
+    // A center field has no samples on the physical faces. Each time level
+    // carries its own prescribed outward normal speeds for tracing.
+    template <typename Read>
+    struct CellCarrier {
+        using FieldType = typename Read::FieldType;
+        Read velocity;
+        BoundaryValues<float> normal;
+    };
+
     template <TrajectoryTexture Field>
         requires (Field::vector_layout == VectorLayout::MAC)
-    struct TextureVelocity {
+    struct TextureCarrier {
         using FieldType = Field;
         using Sampler   = TextureSampler<Field>;
         cuda::std::array<cudaTextureObject_t, 3> textures;
@@ -64,7 +74,7 @@ namespace pyro {
 
     namespace detail {
         template <Filter filter, typename Domain, typename View>
-        concept TraceVelocity = std::same_as<typename View::FieldType::Domain, Domain> && std::same_as<typename View::FieldType::Value, float3> && (View::FieldType::vector_layout == VectorLayout::MAC) && (std::same_as<View, typename View::FieldType::ReadView> || (filter == Filter::Trilinear && std::same_as<View, TextureVelocity<typename View::FieldType>>) );
+        concept TraceCarrier = std::same_as<typename View::FieldType::Domain, Domain> && ((View::FieldType::vector_layout == VectorLayout::Cell && std::same_as<View, CellCarrier<typename View::FieldType::ReadView>>) || (View::FieldType::vector_layout == VectorLayout::MAC && (std::same_as<View, typename View::FieldType::ReadView> || (filter == Filter::Trilinear && std::same_as<View, TextureCarrier<typename View::FieldType>>) )));
 
         template <typename View, typename Domain, bool writable>
         concept EventMap = FieldView<View, writable> && OnGrid<View, Domain> && std::same_as<typename View::FieldType::Value, float4> && std::same_as<typename View::FieldType::Format, FP32x4>;
@@ -86,7 +96,7 @@ namespace pyro {
         using Domain = GridType;
 
         template <TraceDirection direction, Filter filter, typename Boundary, typename... Frames>
-            requires (sizeof...(Frames) == 1 || sizeof...(Frames) == 2) && (detail::TraceVelocity<filter, Domain, Frames> && ...)
+            requires (sizeof...(Frames) == 1 || sizeof...(Frames) == 2) && (detail::TraceCarrier<filter, Domain, Frames> && ...)
         __device__ static TraceResult trace(float3 point, float dt, const Boundary& boundary, const Frames&... frames) {
             const auto velocity = [&](float3 p, float time) {
                 const auto position = boundary.template restrict_point<Domain>(p);
@@ -141,13 +151,13 @@ namespace pyro {
         }
 
         template <TraceDirection direction, Filter filter, typename View, typename Write, typename Boundary>
-            requires detail::TraceVelocity<filter, Domain, View> && detail::EventMap<Write, Domain, true>
+            requires detail::TraceCarrier<filter, Domain, View> && detail::EventMap<Write, Domain, true>
         static void map(View velocity, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
             cuda::launch(stream, map_config<Write>, detail::trace_map<Trajectory, direction, filter, Write, Boundary, View>, dst, dt, boundary, velocity);
         }
 
         template <TraceDirection direction, Filter filter, typename Current, typename Next, typename Write, typename Boundary>
-            requires detail::TraceVelocity<filter, Domain, Current> && detail::TraceVelocity<filter, Domain, Next> && detail::EventMap<Write, Domain, true>
+            requires detail::TraceCarrier<filter, Domain, Current> && detail::TraceCarrier<filter, Domain, Next> && detail::EventMap<Write, Domain, true>
         static void map(Current current, Next next, Write dst, const Boundary& boundary, float dt, cuda::stream_ref stream) {
             cuda::launch(stream, map_config<Write>, detail::trace_map<Trajectory, direction, filter, Write, Boundary, Current, Next>, dst, dt, boundary, current, next);
         }

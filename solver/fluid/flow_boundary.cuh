@@ -16,7 +16,6 @@ namespace pyro {
         constexpr bool fixes_normal_velocity() const { return is_wall() || kind == FlowCondition::NormalVelocity; }
 
         __host__ __device__ static constexpr float normal_sign(Side side) { return side == Side::Low ? -1.f : 1.f; }
-
         __host__ __device__ static constexpr unsigned bit(Axis axis, Side side) { return 1u << (2 * static_cast<int>(axis) + static_cast<int>(side)); }
     };
 
@@ -63,7 +62,18 @@ namespace pyro {
             return values;
         }
 
-        constexpr BoundaryValues<float> velocity_values(BoundaryValues<float> values) const { return clear_faces(values, walls); }
+        static constexpr BoundaryConditions pressure_conditions(const FlowConditions& conditions) {
+            const auto face = [&](Axis axis, Side side) -> FaceCondition {
+                const auto rule = conditions.at(axis, side);
+                if (rule.kind == FlowCondition::PressureDirichlet) return {Condition::Dirichlet};
+                if (rule.kind == FlowCondition::PressureRobin) return {Condition::Robin, rule.a, rule.b};
+                return {Condition::Neumann};
+            };
+            return {face(Axis::X, Side::Low), face(Axis::X, Side::High), face(Axis::Y, Side::Low), face(Axis::Y, Side::High), face(Axis::Z, Side::Low), face(Axis::Z, Side::High)};
+        }
+
+        constexpr BoundaryValues<float> pressure_values(BoundaryValues<float> values) const { return clear_faces(values, fixed); }
+        constexpr BoundaryValues<float> velocity_values(BoundaryValues<float> values) const { return clear_faces(values, walls | ~fixed); }
 
         template <typename Faces>
             requires (Faces::FieldType::vector_layout == VectorLayout::MAC)

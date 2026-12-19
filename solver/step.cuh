@@ -1,38 +1,39 @@
 #ifndef PYRO_SOLVER_STEP_CUH
 #define PYRO_SOLVER_STEP_CUH
 #include "fluid/types.cuh"
+#include "step/adaptive_step.cuh"
 #include "step/execution.cuh"
-#include "step/fields.cuh"
-#include "step/forces.cuh"
-#include "step/pressure.cuh"
+#include "step/field_stage.cuh"
+#include "step/force_stage.cuh"
+#include "step/pressure_stage.cuh"
 #include "step/state.cuh"
 #include "step/types.cuh"
-#include "step/velocity.cuh"
+#include "step/velocity_stage.cuh"
 #include <algorithm>
 #include <concepts>
 #include <cuda/buffer>
 
 namespace pyro {
     template <typename State, Integration method, typename Pressure>
-        requires std::same_as<typename State::Domain, typename Pressure::Domain>
     struct Step {
-        using Domain                = typename State::Domain;
-        using Velocity              = typename State::Velocity;
+        static constexpr auto arrangement = State::arrangement;
+        using Domain                      = typename State::Domain;
 
         State& state;
         StepExecution execution;
         VelocityStage<State, method> velocity;
         ForceStage<State> forces;
         FieldStage<State, method> fields;
-        Pressure pressure;
+        PressureStage<State, Pressure> pressure;
 
-        Step(State& state, const FlowConditions& conditions, cuda::stream_ref stream, cuda::device_memory_pool& pool)
+        template <typename... Coefficients>
+        Step(State& state, const FlowConditions& conditions, Pressure settings, InitialGuess guess, cuda::stream_ref stream, cuda::device_memory_pool& pool, Coefficients... coefficient)
             : state(state),
               execution(stream, pool),
               velocity(state, conditions, execution),
               forces(state, execution),
               fields(state, conditions, execution),
-              pressure(conditions, execution) {}
+              pressure(conditions, settings, guess, execution, coefficient...) {}
 
         Step(const Step&)            = delete;
         Step& operator=(const Step&) = delete;
@@ -40,9 +41,22 @@ namespace pyro {
         Step& operator=(Step&&)      = delete;
 
         std::size_t prepare() {
-            const auto bytes = std::max({velocity.workspace_bytes, forces.workspace_bytes, pressure.workspace_bytes, fields.workspace_bytes});
+            const auto bytes  = std::max({velocity.workspace_bytes, forces.workspace_bytes, PressureStage<State, Pressure>::Workspace::byte_count, fields.workspace_bytes});
             execution.scratch = cuda::make_buffer<std::byte>(execution.stream, execution.pool.as_ref(), bytes, cuda::no_init);
             return bytes;
+        }
+
+        template <typename Target>
+        void initialize(const BoundaryValues<float>& values, Target target, bool project_initial = true, InitialGuess guess = InitialGuess::Zero) {
+            const StageInput initial{{}, {}, 0, state.current, state.current, state.current, true};
+            velocity.prepare_projection(initial, values, true);
+            if (project_initial) pressure.project(state, initial, values, target, guess);
+            else if (pressure.regular_guess == InitialGuess::Existing) pressure.phi.fill(0.f, execution.stream);
+        }
+
+        float adaptive(StepLimits limits, double time, double remaining) {
+            if (!controller) controller.emplace(execution.stream, execution.pool);
+            return controller->adaptive(velocity, fields, limits, time, remaining);
         }
 
         template <typename Boundary, typename Target>
@@ -64,7 +78,9 @@ namespace pyro {
             if (strang) {
                 const StageInput before{time, {}, -1, current, current, base, false};
                 velocity.diffuse_before(time);
-                pressure.project(state, before, values(.5f), target);
+                const auto half = values(.5f);
+                velocity.prepare_projection(before, half);
+                pressure.project(state, before, half, target);
             }
             fields.sample(time);
             fields.diffuse_before(time);
@@ -81,14 +97,16 @@ namespace pyro {
                 fields.advance_coupled(stage);
 
                 if (stage.last && velocity.split == Splitting::Lie) velocity.diffuse_after(output, i, time);
-                pressure.project(state, stage, values(stage.scheme.output_fraction), target);
+                const auto output_values = values(stage.scheme.output_fraction);
+                velocity.prepare_projection(stage, output_values);
+                pressure.project(state, stage, output_values, target);
                 input = output;
             }
 
             if (strang) {
                 const StageInput after{time, {}, count, base, next, next, true};
-                pressure.preserve_increment(state, next, velocity.end_values);
                 velocity.diffuse_after(next, count, time);
+                velocity.prepare_projection(after, velocity.end_values);
                 pressure.project(state, after, velocity.end_values, target);
             }
 
@@ -98,6 +116,9 @@ namespace pyro {
             state.current = next;
             ++execution.submitted;
         }
+
+    private:
+        std::optional<AdaptiveStep<State>> controller;
     };
 }
 #endif

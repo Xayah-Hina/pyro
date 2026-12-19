@@ -1,5 +1,5 @@
-#ifndef PYRO_SOLVER_STEP_FIELDS_CUH
-#define PYRO_SOLVER_STEP_FIELDS_CUH
+#ifndef PYRO_SOLVER_STEP_FIELD_STAGE_CUH
+#define PYRO_SOLVER_STEP_FIELD_STAGE_CUH
 #include "execution.cuh"
 #include "solver/fluid/advection.cuh"
 #include "solver/fluid/diffusion.cuh"
@@ -36,6 +36,7 @@ namespace pyro {
         };
 
         std::size_t workspace_bytes{};
+        bool cell_flux{};
         State& state;
         StepExecution& execution;
         const AdvectionBoundary<false> boundary;
@@ -64,7 +65,6 @@ namespace pyro {
         void advance_coupled(const StageInput& stage) {
             for (const auto& update : stage_samples) update(stage.time.at(stage.scheme.input_fraction));
             for (const auto& transport : coupled) transport(stage);
-            for (const auto& source : stage_sources) source(stage);
         }
 
         void transport(StepTime time) {
@@ -85,7 +85,12 @@ namespace pyro {
             for (const auto& action : updates) action(next, time, execution.stream);
         }
 
-        template <typename Op, typename Trace, Filter filter, CarrierTime carrier, typename Slots, typename Values, typename... Textures>
+        template <typename Op, typename Trace, CarrierTime carrier, Filter filter = Filter::Trilinear, ManagedField Slots>
+        void use_advection(Slots& fields) {
+            use_advection<Op, Trace, carrier, filter>(fields, fields.exterior);
+        }
+
+        template <typename Op, typename Trace, CarrierTime carrier, Filter filter = Filter::Trilinear, typename Slots, typename Values, typename... Textures>
         void use_advection(Slots& fields, Values& exterior, const Textures&... textures) {
             const auto views     = bind_views(fields, textures...);
             using F              = typename decltype(views(0, true).first)::FieldType;
@@ -105,7 +110,7 @@ namespace pyro {
             });
         }
 
-        template <Location site, typename Trace, Filter filter, CarrierTime carrier>
+        template <Location site, typename Trace, CarrierTime carrier, Filter filter = Filter::Trilinear>
             requires std::same_as<typename Trace::Domain, Domain>
         MapGroup<site> add_map_group() {
             auto& group = groups.emplace_back();
@@ -147,10 +152,12 @@ namespace pyro {
         }
 
         template <typename Op, Integration method, CarrierTime carrier, typename Slots>
+            requires (State::Carrier::vector_layout == VectorLayout::MAC)
         void use_flux(Slots& fields, auto& exterior) {
+            cell_flux = true;
             static_assert(std::remove_reference_t<decltype(fields[0])>::location == Location::Cell);
             static_assert(carrier != CarrierTime::Interpolated && !StageField<Slots>);
-            workspace_bytes = std::max(workspace_bytes, Op::template byte_count<method, std::remove_reference_t<decltype(fields[0])>>());
+            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<std::remove_reference_t<decltype(fields[0])>, method>::byte_count);
             transports.emplace_back([this, &fields, &exterior](StepTime time, std::byte* scratch) {
                 const int n   = state.current;
                 const auto bc = [&](float fraction) {
@@ -162,32 +169,42 @@ namespace pyro {
         }
 
         template <typename Op, StageField Slots, typename... Terms>
-        void use_coupled(Slots& fields, auto& exterior, Terms&... terms) {
-            static_assert(std::remove_reference_t<decltype(fields[0])>::location == Location::Cell);
+            requires (State::Carrier::vector_layout == VectorLayout::MAC)
+        void use_coupled(Slots& fields, auto& exterior, Terms... terms) {
+            cell_flux = true;
+            static_assert(Slots::Field::location == Location::Cell);
             static_assert(integrator != Integration::Midpoint || Op::limiting == FluxLimit::None);
             workspace_bytes = std::max(workspace_bytes, Op::template Workspace<typename Slots::Field>::byte_count);
-            if constexpr (integrator != Integration::Euler) fields.middle.emplace(execution.stream, execution.pool);
-            coupled.emplace_back([this, &fields, &exterior, &terms...](const StageInput& stage) {
-                const auto n   = state.current;
-                const auto src = detail::transport_input(fields, n, stage.input_slot);
-                const auto dst = fields[stage.output_slot].write_view();
-                float decay    = 0.f;
-                if constexpr (Op::limiting == FluxLimit::Positive && sizeof...(Terms)) {
-                    const auto sink = [&]<typename T>(const T& term) {
-                        if constexpr (std::same_as<T, Dissipation>) decay += term.rate;
+            if constexpr (integrator != Integration::Euler) fields.intermediate.emplace(execution.stream, execution.pool);
+            const auto sample = []<typename Term>(const Term& term, StepTime time, float fraction) {
+                if constexpr (std::invocable<const Term&, StepTime, float>) return term(time, fraction);
+                else return term;
+            };
+            if constexpr (sizeof...(Terms))
+                stage_rates.emplace_back([sample, terms...](double t) {
+                    const auto rate = []<typename Term>(const Term& term) {
+                        if constexpr (std::same_as<Term, Dissipation>) return term.rate;
+                        else if constexpr (requires { term.template explicit_rate<typename Slots::Field>(); }) return term.template explicit_rate<typename Slots::Field>();
+                        else return 0.f;
                     };
-                    (sink(terms), ...);
-                }
-                Op::apply(detail::transport_input(fields, n, n), src, dst, state.faces(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, {exterior, boundary.walls}, decay);
-                if constexpr (sizeof...(Terms)) ControlVolume<typename Slots::Field>::template launch<ContinuousSource>(execution.stream, src, dst, stage.dt(), stage.scheme.input_fraction, terms...);
-            });
-        }
-
-        template <StageField Slots, typename Term>
-        void add_stage_source(Slots& fields, Term term) {
-            stage_sources.emplace_back([this, &fields, term](const StageInput& stage) {
-                const auto src = detail::transport_input(fields, state.current, stage.input_slot);
-                ControlVolume<typename Slots::Field>::template launch<ContinuousSource>(execution.stream, src, fields[stage.output_slot].write_view(), stage.dt(), stage.scheme.input_fraction, term(stage.time, stage.scheme.input_fraction));
+                    return (rate(sample(terms, {t, 0.f}, 0.f)) + ...);
+                });
+            coupled.emplace_back([this, &fields, &exterior, sample, terms...](const StageInput& stage) {
+                const int n        = state.current;
+                const auto src     = detail::transport_input(fields, n, stage.input_slot);
+                const auto dst     = fields[stage.output_slot].write_view();
+                const auto advance = [&](const auto&... active) {
+                    float decay = 0.f;
+                    if constexpr (Op::limiting == FluxLimit::Positive && sizeof...(Terms)) {
+                        const auto sink = [&]<typename T>(const T& term) {
+                            if constexpr (std::same_as<T, Dissipation>) decay += term.rate;
+                        };
+                        (sink(active), ...);
+                    }
+                    Op::apply(detail::transport_input(fields, n, n), src, dst, state.carrier(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, {exterior, boundary.walls}, decay);
+                    if constexpr (sizeof...(Terms)) ControlVolume<typename Slots::Field>::template launch<ContinuousSource>(execution.stream, src, dst, stage.dt(), stage.scheme.input_fraction, active...);
+                };
+                advance(sample(terms, stage.time, stage.scheme.input_fraction)...);
             });
         }
 
@@ -206,14 +223,15 @@ namespace pyro {
         void use_diffusion(unsigned id, Slots& fields, Source source, int iterations) {
             using Op        = std::remove_cvref_t<decltype(source(StepTime{}))>;
             using F         = std::remove_reference_t<decltype(fields[0])>;
-            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<F>::byte_count());
-            if constexpr (splitting == Splitting::Strang) fields.half.emplace(execution.stream, execution.pool);
+            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<F>::byte_count);
+            if constexpr (splitting == Splitting::Strang) fields.split.emplace(execution.stream, execution.pool);
+            if constexpr (!Op::implicit) split_rates.emplace_back([source](double t) { return source(StepTime{t, 0.f}).template explicit_rate<F>(); });
             const auto diffuse = [this, &fields, source, iterations, id](StepTime time, bool before) {
                 const int n   = state.current;
                 auto* status  = execution.results.data();
                 const auto op = source(time);
                 if constexpr (splitting == Splitting::Strang) {
-                    if (before) op.apply(fields[n].read_view(), fields.half->write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, iterations, status, 0.f, .5f);
+                    if (before) op.apply(fields[n].read_view(), fields.split->write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, iterations, status, 0.f, .5f);
                     else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, iterations, status, .5f, 1.f);
                 } else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), time.dt, execution.scratch.data(), execution.stream, iterations, status, 0.f, 1.f);
                 if constexpr (Op::implicit) execution.record_diffusion(StepOperation::Diffusion, before ? -1 : StageCoefficients::count(integrator), id);
@@ -232,7 +250,7 @@ namespace pyro {
 
         std::vector<Group> groups;
         std::vector<std::function<void(StepTime, std::byte*)>> transports;
-        std::vector<std::function<void(const StageInput&)>> coupled, stage_sources;
+        std::vector<std::function<void(const StageInput&)>> coupled;
         std::vector<std::function<void(StepTime)>> before, after;
         std::vector<std::function<void(int, StepTime, cuda::stream_ref)>> updates;
 
@@ -247,7 +265,7 @@ namespace pyro {
             };
             if constexpr (ManagedField<Slots>) {
                 return [&fields, pair, ... handles = textures](int slot, bool source) {
-                    auto& field = source && fields.half ? *fields.half : fields[slot];
+                    auto& field = source && fields.split ? *fields.split : fields[slot];
                     return pair(field, handles[slot]...);
                 };
             } else {
@@ -280,10 +298,10 @@ namespace pyro {
             const int n = state.current;
             if constexpr (time == CarrierTime::Midpoint) {
                 static_assert(integrator == Integration::Midpoint);
-                launch(state.faces(detail::intermediate_slot).read_view());
-            } else if constexpr (time == CarrierTime::Old) launch(state.face[n].read_view());
-            else if constexpr (time == CarrierTime::New) launch(state.face[1 - n].read_view());
-            else launch(state.face[n].read_view(), state.face[1 - n].read_view());
+                launch(state.trace_velocity(detail::intermediate_slot));
+            } else if constexpr (time == CarrierTime::Old) launch(state.trace_velocity(n));
+            else if constexpr (time == CarrierTime::New) launch(state.trace_velocity(1 - n));
+            else launch(state.trace_velocity(n), state.trace_velocity(1 - n));
         }
     };
 }

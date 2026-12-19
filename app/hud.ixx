@@ -24,7 +24,10 @@ export namespace pyro::app {
             : queries(device.logical, vk::QueryPoolCreateInfo{.queryType = vk::QueryType::eTimestamp, .queryCount = 2}),
               device(device),
               title(title),
-              grid_size(std::format("{}x{}x{} {}", simulation.domain.resolution[0], simulation.domain.resolution[1], simulation.domain.resolution[2], simulation.layout == VectorLayout::MAC ? "MAC" : "Cell")),
+              grid_size(std::format("{}x{}x{} {}", simulation.domain.resolution[0], simulation.domain.resolution[1], simulation.domain.resolution[2],
+                  simulation.arrangement == GridArrangement::MAC          ? "MAC"
+                  : simulation.arrangement == GridArrangement::CellVertex ? "Cell-Vertex"
+                                                                          : "Cell-Face")),
               tick_ms(device.physical.getProperties().limits.timestampPeriod * 1.e-6) {
             constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
             constexpr vk::DescriptorSetLayoutBinding bindings[]{{0, vk::DescriptorType::eSampledImage, 1, stage}, {1, vk::DescriptorType::eStorageBuffer, 1, stage}, {2, vk::DescriptorType::eStorageImage, 1, stage}};

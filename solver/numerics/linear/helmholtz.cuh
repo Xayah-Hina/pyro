@@ -13,9 +13,11 @@ namespace pyro {
         using Domain = typename Lattice::Domain;
         using Volume = ControlVolume<Lattice>;
 
-        static constexpr auto site                   = Lattice::location;
-        static constexpr bool has_mass_term          = true;
-        static constexpr bool has_constant_nullspace = false;
+        static constexpr auto site = Lattice::location;
+        template <typename T, int threads, unsigned limit>
+        using Nullspace = void;
+        using Vector    = typename Volume::Scalar;
+        __device__ bool prescribed(int3 p) const { return row<std::nullptr_t, true>(nullptr, p, {}).fixed; }
 
         BoundaryConditions boundary{};
         float tau{};

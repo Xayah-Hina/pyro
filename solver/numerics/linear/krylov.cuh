@@ -1,10 +1,10 @@
 #ifndef PYRO_SOLVER_NUMERICS_LINEAR_KRYLOV_CUH
 #define PYRO_SOLVER_NUMERICS_LINEAR_KRYLOV_CUH
-#include "mean.cuh"
-#include "poisson.cuh"
+#include "nullspace.cuh"
 #include "solver/grid/control_volume.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
+#include "system.cuh"
 #include <algorithm>
 #include <cfloat>
 #include <concepts>
@@ -19,23 +19,20 @@ namespace pyro {
     enum struct MultigridProjection : unsigned char { Fused, Separate };
 
     namespace detail {
-        template <typename View, typename Domain, Location site, bool writable>
-        concept KrylovVector = FieldView<View, writable> && OnGrid<View, Domain> && std::same_as<typename View::FieldType::Format, FP32> && (View::FieldType::location == site && View::FieldType::layout != Storage::Array);
-
-        template <typename System, typename Domain, LinearMethod method, typename Field, typename Inverse, Location site>
-        concept KrylovSystem = std::same_as<typename System::Domain, Domain> && (System::site == site) && requires(Field& solution) {
-            { solution.read_view() } -> KrylovVector<Domain, site, false>;
-            { solution.write_view() } -> KrylovVector<Domain, site, true>;
-        } && ((method == LinearMethod::MGPCG && std::is_null_pointer_v<Inverse> && requires(System mg) {
-            mg.op;
+        template <typename System, typename Matrix, LinearMethod method, typename Field, typename Inverse>
+        concept KrylovSystem = LinearSolution<Field, Matrix> && ((method == LinearMethod::MGPCG && std::is_null_pointer_v<Inverse> && requires(System mg) {
+            requires std::same_as<decltype(mg.op), const Matrix>;
             typename System::Workspace;
-        }) || (requires { System::has_mass_term; } && (((method == LinearMethod::CG || method == LinearMethod::DiagonalPCG) && std::is_null_pointer_v<Inverse>) || (method == LinearMethod::CachedDiagonalPCG && KrylovVector<Inverse, Domain, site, false>) )));
+        }) || (std::same_as<System, Matrix> && (((method == LinearMethod::CG || method == LinearMethod::DiagonalPCG) && std::is_null_pointer_v<Inverse>) || (method == LinearMethod::CachedDiagonalPCG && LinearVector<Inverse, typename Matrix::Domain, Matrix::site, false>) )));
 
         template <unsigned count, bool projected, bool reset, typename State>
         __global__ void krylov_direction(float* direction, const float* z, const State* state) {
             const unsigned i = cuda::gpu_thread.index(cuda::grid).x;
             if (i >= count) return;
-            if (!state->active()) return;
+            if (!state->active()) {
+                if constexpr (reset) direction[i] = 0.f;
+                return;
+            }
             float value = z[i];
             if constexpr (projected) value = static_cast<float>(value - state->z_mean);
             if constexpr (!reset) {
@@ -47,9 +44,17 @@ namespace pyro {
         }
     }
 
-    template <typename Domain, typename T, int threads, unsigned block_limit, Location site>
+    template <typename Matrix, typename T = double, int threads = 256, unsigned block_limit = 4096>
         requires (std::same_as<T, float> || std::same_as<T, double>)
     struct Krylov {
+        using Domain                          = typename Matrix::Domain;
+        using Modes                           = typename Matrix::template Nullspace<T, threads, block_limit>;
+        static constexpr auto site            = Matrix::site;
+        static constexpr bool mean_projection = [] {
+            if constexpr (std::is_void_v<Modes>) return false;
+            else return Modes::constant_only;
+        }();
+        static constexpr bool explicit_projection = !std::is_void_v<Modes> && !mean_projection;
         struct Workspace;
 
         template <typename MG>
@@ -69,7 +74,7 @@ namespace pyro {
         template <LinearMethod method, typename System>
         using WorkspaceFor = std::conditional_t<method == LinearMethod::MGPCG, MultigridWorkspace<System>, Workspace>;
 
-        using Vector                    = Field<Domain, FP32, site, Storage::Linear, NoGhost>;
+        using Vector                    = typename Matrix::Vector;
         static constexpr unsigned count = ControlVolume<Vector>::count;
         static constexpr auto config    = cuda::distribute<threads>(count);
         using Reduce                    = TransformReduce<count, threads, block_limit>;
@@ -78,22 +83,22 @@ namespace pyro {
             SolveStatus* status;
             T rho, alpha, beta;
             T residual_mean, z_mean, direction_mean, solution_mean;
-            bool needs_preconditioner, verify_zero, rhs_has_mean;
+            bool enabled, verify_zero;
 
             __device__ bool active() const { return rho > T(0); }
 
             __device__ void breakdown() {
-                *status              = SolveStatus::Breakdown;
-                rho                  = T(0);
-                needs_preconditioner = false;
-                verify_zero          = false;
+                if (*status == SolveStatus::Success) *status = SolveStatus::Breakdown;
+                rho         = T(0);
+                enabled     = false;
+                verify_zero = false;
             }
 
             __device__ void prepare(T magnitude, T mean) {
                 residual_mean = mean;
                 if (!cuda::std::isfinite(magnitude) || !cuda::std::isfinite(mean)) return breakdown();
-                needs_preconditioner = magnitude > T(0);
-                if (!needs_preconditioner) {
+                enabled = magnitude > T(0);
+                if (!enabled) {
                     verify_zero = active() || mean != T(0);
                     rho         = T(0);
                 }
@@ -104,6 +109,7 @@ namespace pyro {
                 if (!cuda::std::isfinite(squared) || !cuda::std::isfinite(next) || !cuda::std::isfinite(static_cast<float>(beta)) || next < T(0) || (next == T(0) && squared != T(0))) return breakdown();
                 verify_zero = next == T(0) && (!reset || residual_mean != T(0));
                 rho         = next;
+                enabled     = next > T(0);
             }
         };
 
@@ -129,11 +135,12 @@ namespace pyro {
         };
 
         struct InitialProducts {
-            T rhs{};
+            T rhs{}, norm{};
             ProjectedResidual residual;
 
             __device__ void operator+=(const InitialProducts& other) {
                 rhs += other.rhs;
+                norm += other.norm;
                 residual += other.residual;
             }
         };
@@ -149,11 +156,11 @@ namespace pyro {
             }
         };
 
-        template <LinearMethod method, typename Op, typename Inverse>
+        template <LinearMethod method, typename Inverse>
         struct Preconditioner {
             static constexpr bool identity  = method == LinearMethod::CG;
             static constexpr bool multigrid = method == LinearMethod::MGPCG;
-            Op op;
+            Matrix op;
             Inverse inverse;
 
             __device__ float apply(float r, int3 index) const
@@ -165,7 +172,7 @@ namespace pyro {
             }
         };
 
-        template <InitialGuess guess, bool projected, typename Precondition, typename Rhs, typename Read, typename Write>
+        template <InitialGuess guess, bool projected, bool reproject, typename Precondition, typename Rhs, typename Read, typename Write>
         struct Initialize {
             using Partial = std::conditional_t<projected, InitialProducts, Products>;
             Precondition precondition;
@@ -178,14 +185,22 @@ namespace pyro {
             __device__ void accumulate(Partial& sum, unsigned i) const {
                 const int3 index = ControlVolume<Vector>::index(i);
                 const float b    = rhs.load(index);
-                float r          = b;
+                if constexpr (requires { precondition.op.prescribed(index); }) {
+                    if (precondition.op.prescribed(index)) {
+                        dst.store(index, b);
+                        work.residual[i] = work.direction[i] = 0.f;
+                        return;
+                    }
+                }
+                float r = b;
                 if constexpr (guess == InitialGuess::Zero) dst.store(index, 0.f);
                 else r -= precondition.op.apply(x, index);
                 work.residual[i] = r;
                 if constexpr (projected) {
                     sum.rhs += T(b);
+                    sum.norm += T(fabsf(b));
                     sum.residual += ProjectedResidual{T(r), r, r};
-                } else {
+                } else if constexpr (!reproject || Precondition::multigrid) {
                     sum.squared += T(r) * T(r);
                     if constexpr (!Precondition::multigrid) {
                         const float z     = precondition.apply(r, index);
@@ -200,18 +215,17 @@ namespace pyro {
                 s.status = status;
                 *status  = SolveStatus::Success;
                 if constexpr (projected) {
-                    s.rhs_has_mean = sum.rhs != T(0);
+                    if (incompatible_mode(sum.rhs, sum.norm)) *status = SolveStatus::IncompatibleRhs;
                     if constexpr (Precondition::multigrid) s.prepare(T(sum.residual.high) - T(sum.residual.low), sum.residual.sum / T(count));
                     else s.residual_mean = sum.residual.sum / T(count);
                 } else if constexpr (Precondition::multigrid) s.prepare(sum.squared, T(0));
-                else s.update(sum.rho, sum.squared, true);
+                else if constexpr (!reproject) s.update(sum.rho, sum.squared, true);
             }
         };
 
-        template <typename Op>
         struct Product {
             using Partial = T;
-            Op op;
+            Matrix op;
             Workspace work;
 
             __device__ void accumulate(T& sum, unsigned i) const {
@@ -228,9 +242,9 @@ namespace pyro {
             }
         };
 
-        template <bool projected, typename Write, typename Precondition>
+        template <bool projected, bool reproject, typename Write, typename Precondition>
         struct Update {
-            using Partial = std::conditional_t<Precondition::multigrid, std::conditional_t<projected, ProjectedResidual, T>, std::conditional_t<projected, T, Products>>;
+            using Partial = std::conditional_t<projected, std::conditional_t<Precondition::multigrid, ProjectedResidual, T>, std::conditional_t<Precondition::multigrid || reproject, T, Products>>;
             Write x;
             Workspace work;
             Precondition precondition;
@@ -243,7 +257,7 @@ namespace pyro {
                 x.store(index, value);
                 work.residual[i] = r;
                 if constexpr (Precondition::multigrid && projected) sum += ProjectedResidual{T(r), r, r};
-                else if constexpr (Precondition::multigrid) sum += T(r) * T(r);
+                else if constexpr (Precondition::multigrid || reproject) sum += T(r) * T(r);
                 else if constexpr (projected) sum += T(r);
                 else {
                     const float z = precondition.apply(r, index);
@@ -255,7 +269,7 @@ namespace pyro {
 
             __device__ void finish(const Partial& sum, State& s) const {
                 if constexpr (Precondition::multigrid && projected) s.prepare(T(sum.high) - T(sum.low), sum.sum / T(count));
-                else if constexpr (Precondition::multigrid) s.prepare(sum, T(0));
+                else if constexpr (Precondition::multigrid || reproject) s.prepare(sum, T(0));
                 else if constexpr (projected) s.residual_mean = sum / T(count);
                 else s.update(sum.rho, sum.squared, false);
             }
@@ -298,32 +312,31 @@ namespace pyro {
                         rho -= sum.residual * s.z_mean;
                     }
                 }
-                if constexpr (Precondition::multigrid) s.needs_preconditioner = false;
                 s.update(rho, sum.squared, reset);
                 if constexpr (projected) s.residual_mean = T(0);
             }
         };
 
         // A vanishing recursive residual can hide an incompatible RHS or loss of precision.
-        template <typename Op, typename Rhs, typename Read>
+        template <typename Rhs, typename Read>
         struct VerifyZero {
             using Partial = unsigned;
-            Op op;
+            Matrix op;
             Rhs rhs;
             Read x;
 
             __device__ void accumulate(unsigned& mismatches, unsigned i) const { mismatches += op.residual(x, rhs, ControlVolume<Vector>::index(i)) != 0.f; }
 
             __device__ void finish(unsigned mismatches, State& s) const {
-                if (mismatches) *s.status = s.rhs_has_mean ? SolveStatus::IncompatibleRhs : SolveStatus::Breakdown;
+                if (mismatches && *s.status == SolveStatus::Success) *s.status = SolveStatus::Breakdown;
             }
         };
 
-        template <LinearMethod method, InitialGuess guess, MultigridProjection... projection, typename System, detail::KrylovVector<Domain, site, false> Rhs, typename Field, typename Inverse>
-            requires detail::KrylovSystem<System, Domain, method, Field, Inverse, site>
+        template <LinearMethod method, InitialGuess guess, MultigridProjection projection = MultigridProjection::Fused, typename System, detail::LinearVector<Domain, site, false> Rhs, typename Field, typename Inverse>
+            requires detail::KrylovSystem<System, Matrix, method, Field, Inverse>
         static void solve(const System& system, Rhs rhs, Field& solution, WorkspaceFor<method, System> storage, int iterations, SolveStatus* status, cuda::stream_ref stream, Inverse inverse) {
             constexpr bool multigrid = method == LinearMethod::MGPCG;
-            static_assert(sizeof...(projection) == (multigrid ? 1 : 0));
+
             const auto& op = [&]() -> const auto& {
                 if constexpr (multigrid) return system.op;
                 else return system;
@@ -332,30 +345,41 @@ namespace pyro {
                 if constexpr (multigrid) return storage.krylov;
                 else return storage;
             }();
-            using Op                 = std::remove_cvref_t<decltype(op)>;
-            using Precondition       = Preconditioner<method, Op, Inverse>;
+            using Precondition = Preconditioner<method, Inverse>;
             const Precondition precondition{op, inverse};
             const auto x   = solution.read_view();
             const auto dst = solution.write_view();
             const auto z   = Precondition::identity ? work.residual : work.product;
 
-            const auto run = [&]<bool projected>() {
-                const Initialize<guess, projected, Precondition, Rhs, decltype(solution.read_view()), decltype(solution.write_view())> init{precondition, rhs, x, dst, work, status};
+            const auto run = [&]<typename Nullspace>() {
+                constexpr bool singular  = !std::is_void_v<Nullspace>;
+                constexpr bool projected = singular && mean_projection;
+                constexpr bool reproject = singular && explicit_projection;
+                const Initialize<guess, projected, reproject, Precondition, Rhs, decltype(solution.read_view()), decltype(solution.write_view())> init{precondition, rhs, x, dst, work, status};
                 Reduce::template apply<false>(init, work.state, work.scratch, stream, nullptr);
+                if constexpr (reproject) {
+                    const typename Vector::WriteView residual{{work.residual}};
+                    Nullspace::project_residual(op, residual, work.scratch, stream, rhs, status);
+                    if constexpr (!multigrid) {
+                        Reduce::template apply<false>(PreconditionedProducts<true, false, false, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
+                        cuda::launch(stream, config, detail::krylov_direction<count, false, true, State>, work.direction, z, work.state);
+                    }
+                }
                 if constexpr (projected && !multigrid) {
                     Reduce::template apply<false>(PreconditionedProducts<true, true, true, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
                     cuda::launch(stream, config, detail::krylov_direction<count, true, true, State>, work.direction, z, work.state);
                 }
                 for (int i = 0; i < iterations; ++i) {
                     if constexpr (multigrid) {
-                        constexpr bool fused = projected && ((projection == MultigridProjection::Fused) && ...);
+                        constexpr bool fused = projected && projection == MultigridProjection::Fused;
                         const typename Vector::ReadView residual{{work.residual}};
                         const typename Vector::WriteView correction{{work.product}};
-                        const bool* enabled = &work.state->needs_preconditioner;
-                        if constexpr (fused) {
-                            const detail::ProjectedRhs<typename Vector::ReadView, T> input{residual, &work.state->residual_mean};
-                            system.apply_preconditioner(input, correction, storage.multigrid, stream, enabled);
-                        } else system.apply_preconditioner(residual, correction, storage.multigrid, stream, enabled);
+                        const bool* enabled = &work.state->enabled;
+                        const auto input    = [&] {
+                            if constexpr (fused) return detail::MeanFreeRhs<typename Vector::ReadView, T>{residual, &work.state->residual_mean};
+                            else return residual;
+                        }();
+                        system.apply_preconditioner(input, correction, storage.multigrid, stream, enabled);
                         const auto direction = [&]<bool reset>() {
                             Reduce::template apply<false>(PreconditionedProducts<reset, projected, fused, Precondition>{work, precondition}, work.state, work.scratch, stream, enabled);
                             cuda::launch(stream, config, detail::krylov_direction<count, projected, reset, State>, work.direction, z, work.state);
@@ -364,30 +388,41 @@ namespace pyro {
                         else direction.template operator()<false>();
                     }
 
-                    Reduce::template apply<true>(Product<Op>{op, work}, work.state, work.scratch, stream, nullptr);
-                    Reduce::template apply<true>(Update<projected, decltype(solution.write_view()), Precondition>{dst, work, precondition}, work.state, work.scratch, stream, nullptr);
+                    if constexpr (reproject) Nullspace::project_solution(op, typename Vector::WriteView{{work.direction}}, work.scratch, stream, nullptr, nullptr, &work.state->enabled);
+                    Reduce::template apply<true>(Product{op, work}, work.state, work.scratch, stream, nullptr);
+                    Reduce::template apply<true>(Update<projected, reproject, decltype(solution.write_view()), Precondition>{dst, work, precondition}, work.state, work.scratch, stream, nullptr);
+                    if constexpr (reproject) {
+                        // Project the new residual before preconditioning and computing rho.
+                        if (!multigrid || i + 1 < iterations) Nullspace::project_residual(op, typename Vector::WriteView{{work.residual}}, work.scratch, stream, nullptr, nullptr, &work.state->enabled);
+                        if constexpr (!multigrid) Reduce::template apply<true>(PreconditionedProducts<false, false, false, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
+                    }
                     if constexpr (!multigrid) {
                         if constexpr (projected) Reduce::template apply<true>(PreconditionedProducts<false, true, true, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
                         if (i + 1 < iterations) cuda::launch(stream, config, detail::krylov_direction<count, projected, false, State>, work.direction, z, work.state);
                     }
                 }
-                if constexpr (projected) CellMean<Domain, T, threads, block_limit>::remove(dst, &work.state->solution_mean, work.scratch, stream, nullptr);
-                Reduce::template apply<false>(VerifyZero<Op, Rhs, decltype(solution.read_view())>{op, rhs, x}, work.state, work.scratch, stream, &work.state->verify_zero);
+                if constexpr (reproject) Nullspace::project_solution(op, dst, work.scratch, stream);
+                else if constexpr (projected) Nullspace::project_solution(dst, &work.state->solution_mean, work.scratch, stream, nullptr);
+                Reduce::template apply<false>(VerifyZero<Rhs, decltype(solution.read_view())>{op, rhs, x}, work.state, work.scratch, stream, &work.state->verify_zero);
             };
 
-            if constexpr (Op::has_mass_term) run.template operator()<false>();
-            else if (op.has_constant_nullspace) run.template operator()<true>();
-            else run.template operator()<false>();
+            if constexpr (!std::is_void_v<Modes>)
+                if (op.singular()) return run.template operator()<Modes>();
+            run.template operator()<void>();
         }
     };
 
-    template <typename Domain, typename T, int threads, unsigned block_limit, Location site>
+    template <typename Matrix, typename T, int threads, unsigned block_limit>
         requires (std::same_as<T, float> || std::same_as<T, double>)
-    struct Krylov<Domain, T, threads, block_limit, site>::Workspace {
+    struct Krylov<Matrix, T, threads, block_limit>::Workspace {
         static constexpr std::size_t alignment     = alignof(State);
         static constexpr std::size_t stride        = cuda::round_up(count * sizeof(float), alignment);
-        static constexpr std::size_t scratch_bytes = Reduce::template byte_count<ProjectedProducts>;
-        static constexpr std::size_t byte_count    = 3 * stride + sizeof(State) + scratch_bytes;
+        static constexpr std::size_t scratch_bytes = [] {
+            constexpr auto bytes = Reduce::template byte_count<ProjectedProducts>;
+            if constexpr (explicit_projection) return std::max(bytes, Modes::scratch_bytes);
+            else return bytes;
+        }();
+        static constexpr std::size_t byte_count = 3 * stride + sizeof(State) + scratch_bytes;
 
         float* residual;
         float* direction;

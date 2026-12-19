@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_NUMERICS_DIFFERENTIAL_OPERATORS_CUH
 #include "difference.cuh"
 #include "solver/core/block.cuh"
+#include "solver/grid/control_volume.cuh"
 #include "solver/grid/field.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
@@ -20,6 +21,9 @@ namespace pyro {
         template <typename Scalar, typename Vector>
         concept ScalarVector = std::same_as<typename Scalar::FieldType::Value, float> && (Scalar::Lattice::location == ((Vector::FieldType::vector_layout == VectorLayout::Cell || Vector::FieldType::vector_layout == VectorLayout::MAC) ? Location::Cell : Location::Vertex));
 
+        template <typename Scalar, typename Vector>
+        concept VertexCell = std::same_as<typename Scalar::FieldType::Value, float> && (Scalar::Lattice::location == Location::Vertex && Vector::FieldType::vector_layout == VectorLayout::Cell);
+
         template <typename View>
         constexpr VectorLayout curl_layout = View::FieldType::vector_layout == VectorLayout::MAC  ? VectorLayout::Edge
                                            : View::FieldType::vector_layout == VectorLayout::Edge ? VectorLayout::MAC
@@ -33,8 +37,14 @@ namespace pyro {
             if constexpr (op == Operation::First) dst.store(index, Ops::template derivative<axis, placement>(src, index, bc...));
             if constexpr (op == Operation::Second) dst.store(index, Ops::template second_derivative<axis>(src, index, bc...));
             if constexpr (op == Operation::Mixed) dst.store(index, Ops::template mixed_derivative<axis, other, placement, other_placement>(src, index, bc...));
-            if constexpr (op == Operation::Gradient) dst.store(index, Ops::gradient(src, index, bc...));
-            if constexpr (op == Operation::Divergence) dst.store(index, Ops::divergence(src, index, bc...));
+            if constexpr (op == Operation::Gradient) {
+                if constexpr (VertexCell<Read, Write>) dst.store(index, Ops::template gradient<Location::Cell>(src, index));
+                else dst.store(index, Ops::gradient(src, index, bc...));
+            }
+            if constexpr (op == Operation::Divergence) {
+                if constexpr (VertexCell<Write, Read>) dst.store(index, Ops::template divergence<Location::Vertex>(src, index));
+                else dst.store(index, Ops::divergence(src, index, bc...));
+            }
             if constexpr (op == Operation::Curl) {
                 if constexpr (std::is_void_v<typename Read::Lattice>) dst.store(index, Ops::template curl<axis>(src, index, bc...));
                 else dst.store(index, Ops::curl(src, index, bc...));
@@ -47,6 +57,48 @@ namespace pyro {
         requires (accuracy == 2 || accuracy == 4)
     struct DifferentialOperators {
         using Scheme = Difference<accuracy>;
+
+        // Gradient of the trilinear vertex interpolant at a cell center.
+        template <Location destination, typename View>
+            requires (accuracy == 2 && destination == Location::Cell && View::Lattice::location == Location::Vertex)
+        __device__ static float3 gradient(View field, int3 p) {
+            constexpr auto h = View::FieldType::Domain::inverse_spacing;
+            const float a    = field.load(p);
+            const float b    = field.load({p.x + 1, p.y, p.z});
+            const float c    = field.load({p.x, p.y + 1, p.z});
+            const float d    = field.load({p.x + 1, p.y + 1, p.z});
+            const float e    = field.load({p.x, p.y, p.z + 1});
+            const float f    = field.load({p.x + 1, p.y, p.z + 1});
+            const float g    = field.load({p.x, p.y + 1, p.z + 1});
+            const float l    = field.load({p.x + 1, p.y + 1, p.z + 1});
+            return {.25f * h.x * ((b - a) + (d - c) + (f - e) + (l - g)), .25f * h.y * ((c - a) + (d - b) + (g - e) + (l - f)), .25f * h.z * ((e - a) + (f - b) + (g - c) + (l - d))};
+        }
+
+        // Keep quarter-face contributions separate until boundary fluxes are included.
+        template <typename View>
+            requires (accuracy == 2 && View::FieldType::vector_layout == VectorLayout::Cell)
+        __device__ static float3 vertex_flux(View velocity, int3 p) {
+            constexpr auto n = View::FieldType::Domain::resolution;
+            float3 u[8]{};
+#pragma unroll
+            for (int corner = 0; corner < 8; ++corner) {
+                const int3 c{p.x - (corner & 1), p.y - ((corner >> 1) & 1), p.z - (corner >> 2)};
+                if (unsigned(c.x) < n.x && unsigned(c.y) < n.y && unsigned(c.z) < n.z) u[corner] = velocity.load(c);
+            }
+            const float x = (u[0].x - u[1].x) + (u[2].x - u[3].x) + (u[4].x - u[5].x) + (u[6].x - u[7].x);
+            const float y = (u[0].y - u[2].y) + (u[1].y - u[3].y) + (u[4].y - u[6].y) + (u[5].y - u[7].y);
+            const float z = (u[0].z - u[4].z) + (u[1].z - u[5].z) + (u[2].z - u[6].z) + (u[3].z - u[7].z);
+            return {.25f * x, .25f * y, .25f * z};
+        }
+
+        template <Location destination, typename View>
+            requires (accuracy == 2 && destination == Location::Vertex && View::FieldType::vector_layout == VectorLayout::Cell)
+        __device__ static float divergence(View velocity, int3 p) {
+            using Vertex       = Field<typename View::FieldType::Domain, FP32, Location::Vertex, Storage::Linear, NoGhost>;
+            const auto flux    = vertex_flux(velocity, p);
+            constexpr auto inv = View::FieldType::Domain::inverse_spacing;
+            return (flux.x * inv.x + flux.y * inv.y + flux.z * inv.z) / ControlVolume<Vertex>::weight(p);
+        }
 
         template <Axis axis, Placement placement, typename View, typename... BC>
         __device__ static auto derivative(View field, int3 index, const BC&... bc) {
@@ -140,7 +192,7 @@ namespace pyro {
         }
 
         template <detail::ReadableField Read, detail::WritableField Write, typename... BC>
-            requires detail::SameGrid<Read, Write> && detail::ScalarVector<Read, Write>
+            requires detail::SameGrid<Read, Write> && (detail::ScalarVector<Read, Write> || (accuracy == 2 && sizeof...(BC) == 0 && detail::VertexCell<Read, Write>) )
         static void gradient(Read src, Write dst, cuda::stream_ref stream, const BC&... bc) {
             if constexpr (std::is_void_v<typename Write::Lattice>) {
                 derivative<Axis::X, Placement::Staggered>(src, dst.x, stream, bc...);
@@ -150,7 +202,7 @@ namespace pyro {
         }
 
         template <detail::ReadableField Read, detail::WritableField Write, typename... BC>
-            requires detail::SameGrid<Read, Write> && detail::ScalarVector<Write, Read>
+            requires detail::SameGrid<Read, Write> && (detail::ScalarVector<Write, Read> || (accuracy == 2 && sizeof...(BC) == 0 && detail::VertexCell<Write, Read>) )
         static void divergence(Read src, Write dst, cuda::stream_ref stream, const BC&... bc) {
             launch<detail::Operation::Divergence, Axis::X, Placement::Collocated, Axis::Y, Placement::Collocated>(src, dst, stream, bc...);
         }

@@ -115,7 +115,7 @@ namespace pyro {
             return true;
         }
 
-        template <Axis component, bool vector, typename View, typename Inspect>
+        template <Axis component, bool vector = velocity, typename View, typename Inspect>
         __device__ auto load(View field, int3 index, const Inspect& inspect) const {
             unsigned reflected = 0;
             const auto fold    = [&]<Axis axis>() {
@@ -176,7 +176,26 @@ namespace pyro {
 
         template <Filter filter, typename View>
         __device__ float3 carrier(View field, float3 point) const {
-            return {sample<filter, Axis::X, true>(field.x, point, nullptr), sample<filter, Axis::Y, true>(field.y, point, nullptr), sample<filter, Axis::Z, true>(field.z, point, nullptr)};
+            if constexpr (View::FieldType::vector_layout == VectorLayout::Cell) {
+                auto v = sample<filter, Axis::X, true>(field.velocity, point, nullptr);
+                // Interpolate the last half-cell to the prescribed face.
+                constexpr auto n  = View::FieldType::Domain::resolution;
+                const auto normal = [&](Axis axis, float p, float extent, float& u) {
+                    const Side side      = p < .5f ? Side::Low : Side::High;
+                    const float distance = side == Side::Low ? p : extent - p;
+                    const unsigned bit   = FlowFace::bit(axis, side);
+                    if (distance >= .5f || !(fixed & bit)) return;
+                    // Interpolating filters already impose odd reflection at a wall.
+                    if constexpr (filter != Filter::Nearest)
+                        if (walls & bit) return;
+                    const float speed = walls & bit ? 0.f : FlowFace::normal_sign(side) * field.normal.at(axis, side);
+                    u                 = fmaf(2.f * distance, u - speed, speed);
+                };
+                normal(Axis::X, point.x, n.x, v.x);
+                normal(Axis::Y, point.y, n.y, v.y);
+                normal(Axis::Z, point.z, n.z, v.z);
+                return v;
+            } else return {sample<filter, Axis::X, true>(field.x, point, nullptr), sample<filter, Axis::Y, true>(field.y, point, nullptr), sample<filter, Axis::Z, true>(field.z, point, nullptr)};
         }
 
         template <Axis component, typename Lattice, typename T>

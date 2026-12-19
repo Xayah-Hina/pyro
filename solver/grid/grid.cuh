@@ -29,6 +29,15 @@ namespace pyro {
         __host__ __device__ constexpr IndexBox expanded(int3 lower, int3 upper) const { return {{first.x - lower.x, first.y - lower.y, first.z - lower.z}, {extent.x + lower.x + upper.x, extent.y + lower.y + upper.y, extent.z + lower.z + upper.z}}; }
     };
 
+    enum struct UnitGridOrigin : unsigned char { Corner, BaseCenter };
+
+    template <int size, UnitGridOrigin placement>
+    struct UnitGrid {
+        static constexpr int3 resolution{size, size, size};
+        static constexpr float3 origin = placement == UnitGridOrigin::Corner ? float3{0.f, 0.f, 0.f} : float3{-.5f, 0.f, -.5f};
+        static constexpr float3 spacing{1.f / size, 1.f / size, 1.f / size};
+    };
+
     template <typename Preset>
     struct Grid {
         static constexpr int3 resolution   = Preset::resolution;

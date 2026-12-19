@@ -2,10 +2,13 @@
 #define PYRO_SOLVER_GRID_VECTOR_FIELD_CUH
 #include "field.cuh"
 #include "types.cuh"
+#include <algorithm>
 #include <concepts>
+#include <cstddef>
 #include <cuda/memory_pool>
 #include <cuda/stream>
 #include <type_traits>
+#include <utility>
 
 namespace pyro {
     template <typename GridType, typename Format, VectorLayout arrangement, Storage kind, typename Layers>
@@ -14,15 +17,13 @@ namespace pyro {
     template <typename GridType, typename DataFormat, VectorLayout arrangement, Storage kind, typename Layers>
         requires std::same_as<typename DataFormat::Value, float>
     struct VectorField<GridType, DataFormat, arrangement, kind, Layers> {
-        using Domain                    = GridType;
-        using Format                    = DataFormat;
-        static constexpr auto layout    = kind;
-        static constexpr bool is_packed = false;
-        using Value                     = float3;
-
+        using Domain                                = GridType;
+        using Format                                = DataFormat;
+        static constexpr auto layout                = kind;
+        static constexpr bool is_packed             = false;
+        using Value                                 = float3;
         static constexpr VectorLayout vector_layout = arrangement;
-
-        static constexpr bool collocated = arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex;
+        static constexpr bool collocated            = arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex;
 
         template <Location face, Location edge>
         static constexpr Location component_site = arrangement == VectorLayout::MAC  ? face
@@ -111,16 +112,14 @@ namespace pyro {
     template <typename GridType, typename DataFormat, VectorLayout arrangement, Storage kind, typename Layers>
         requires std::same_as<typename DataFormat::Value, float4> && (arrangement == VectorLayout::Cell || arrangement == VectorLayout::Vertex)
     struct VectorField<GridType, DataFormat, arrangement, kind, Layers> {
-        using Domain                    = GridType;
-        using Format                    = DataFormat;
-        static constexpr auto layout    = kind;
-        static constexpr bool is_packed = true;
-        using Value                     = float3;
-        using Packed                    = Field<Domain, DataFormat, arrangement == VectorLayout::Cell ? Location::Cell : Location::Vertex, kind, Layers>;
-
+        using Domain                                = GridType;
+        using Format                                = DataFormat;
+        static constexpr auto layout                = kind;
+        static constexpr bool is_packed             = true;
+        using Value                                 = float3;
+        using Packed                                = Field<Domain, DataFormat, arrangement == VectorLayout::Cell ? Location::Cell : Location::Vertex, kind, Layers>;
         static constexpr VectorLayout vector_layout = arrangement;
-
-        static constexpr bool collocated = true;
+        static constexpr bool collocated            = true;
 
         template <bool writable>
         struct View {
@@ -188,6 +187,16 @@ namespace pyro {
             if constexpr (View::FieldType::is_packed) return Channel{v};
             else return FieldAxis<typename View::FieldType::X, axis>::component(v);
         }
+    };
+
+    // Components run serially and reuse storage, including packed vector fields.
+    template <typename Operator, typename Vector>
+    struct ComponentWorkspace {
+        template <Axis axis>
+        using Work = typename Operator::template Workspace<typename decltype(Channel<axis, typename Vector::ReadView>::select(std::declval<typename Vector::ReadView>()))::Lattice>;
+
+        static constexpr std::size_t alignment  = std::max({Work<Axis::X>::alignment, Work<Axis::Y>::alignment, Work<Axis::Z>::alignment});
+        static constexpr std::size_t byte_count = std::max({Work<Axis::X>::byte_count, Work<Axis::Y>::byte_count, Work<Axis::Z>::byte_count});
     };
 }
 #endif

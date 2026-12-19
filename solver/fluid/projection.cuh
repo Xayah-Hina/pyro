@@ -1,34 +1,19 @@
 #ifndef PYRO_SOLVER_FLUID_PROJECTION_CUH
 #define PYRO_SOLVER_FLUID_PROJECTION_CUH
-#include "projection_boundary.cuh"
+#include "flow_boundary.cuh"
 #include "solver/core/block.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/differential_operators.cuh"
-#include "solver/numerics/linear/krylov.cuh"
-#include "solver/numerics/linear/multigrid.cuh"
 #include "solver/numerics/linear/poisson.cuh"
+#include "solver/numerics/linear/system.cuh"
 #include "solver/numerics/types.cuh"
 #include <concepts>
 #include <cstddef>
-#include <cuda/buffer>
-#include <cuda/cmath>
 #include <cuda/launch>
-#include <cuda/memory_pool>
-#include <cuda/std/array>
 #include <cuda/stream>
 #include <type_traits>
 
 namespace pyro {
-    enum struct ProjectionFaces : unsigned char { Reconstruct, Provided };
-    enum struct FaceReconstruction { Reconstruct, Increment, Save, Restore };
-
-    template <typename Cells, typename Faces>
-    struct FaceHistory {
-        Cells base, input;
-        Faces base_faces, input_faces;
-        float blend;
-    };
-
     namespace detail {
         template <typename View, typename Domain, VectorLayout layout>
         concept ProjectionView = OnGrid<View, Domain> && (View::FieldType::vector_layout == layout) && (View::FieldType::layout != Storage::Array) && std::same_as<typename View::FieldType::Format, std::conditional_t<View::FieldType::is_packed, FP32x4, FP32>>;
@@ -36,57 +21,8 @@ namespace pyro {
         template <typename View, typename Domain, VectorLayout layout>
         concept ProjectionVelocity = ProjectionView<View, Domain, layout> && WritableField<View>;
 
-        template <typename Op, typename Domain>
-        concept ProjectionOperator = std::same_as<typename Op::Domain, Domain> && (!Op::has_mass_term);
-
-        template <typename View, typename Domain>
-        concept ProjectionTarget = std::is_null_pointer_v<View> || std::same_as<View, float> || PoissonCell<View, Domain, false>;
-
-        template <FaceReconstruction mode, typename Cells, typename Faces, typename History>
-        __global__ void reconstruct_faces(Block3D::Config config, Cells cells, Faces faces, unsigned fixed, BoundaryValues<float> values, History history) {
-            const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
-            if (!Block3D::contains(index, Cells::FieldType::Domain::resolution)) return;
-
-            const auto write = [&]<Axis axis>(auto face) {
-                using Geometry   = FieldAxis<typename Cells::Lattice, axis>;
-                const auto store = [&](int3 p) {
-                    const auto predict = [&](auto src) { return ProjectionBoundary::predict<axis>(src, p, fixed, values); };
-                    float value        = predict(cells);
-                    if constexpr (mode != FaceReconstruction::Reconstruct) {
-                        const int i = Geometry::component(p);
-                        if ((i == 0 || i == Geometry::length) && (fixed & FlowFace::bit(axis, i ? Side::High : Side::Low))) {
-                            face.store(p, value);
-                            return;
-                        }
-                        if constexpr (mode == FaceReconstruction::Save) value = face.load(p) - value;
-                        if constexpr (mode == FaceReconstruction::Restore) value += face.load(p);
-                        if constexpr (mode == FaceReconstruction::Increment) {
-                            const float a = Geometry::component(history.base_faces).load(p) - predict(history.base);
-                            if (history.blend == 0.f) value += a;
-                            else {
-                                const float b = Geometry::component(history.input_faces).load(p) - predict(history.input);
-                                value += fmaf(history.blend, b - a, a);
-                            }
-                        }
-                    }
-                    face.store(p, value);
-                };
-
-                store(index);
-                if (Geometry::component(index) == Geometry::length - 1) {
-                    int3 end = index;
-                    ++Geometry::component(end);
-                    store(end);
-                }
-            };
-
-            write.template operator()<Axis::X>(faces.x);
-            write.template operator()<Axis::Y>(faces.y);
-            write.template operator()<Axis::Z>(faces.z);
-        }
-
         template <typename Op, typename Faces, typename Write, typename Target>
-        __global__ void projection_rhs(Block3D::Config config, Op op, Faces faces, Write rhs, BoundaryValues<float> pressure, Target target) {
+        __global__ void cell_pressure_rhs(Block3D::Config config, Op op, Faces faces, Write rhs, BoundaryValues<float> pressure, Target target) {
             const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
             if (!Block3D::contains(index, Op::Domain::resolution)) return;
             float value = -DifferentialOperators<2>::divergence(faces, index);
@@ -97,7 +33,7 @@ namespace pyro {
         }
 
         template <typename Op, typename Cells, typename Faces, typename Read, typename Status>
-        __global__ void correct_velocity(Block3D::Config config, Op op, Cells cells, Faces faces, Read phi, BoundaryValues<float> pressure, Status status) {
+        __global__ void correct_face_velocity(Block3D::Config config, Op op, Cells cells, Faces faces, Read phi, BoundaryValues<float> pressure, Status status) {
             if constexpr (requires { status.failed(); }) {
                 if (status.failed()) return;
             } else if constexpr (!std::is_null_pointer_v<Status>) {
@@ -131,109 +67,98 @@ namespace pyro {
                 cells.store(index, {u.x - x, u.y - y, u.z - z});
             }
         }
-    }
 
-    template <LinearMethod method, typename Solver, typename System, MultigridProjection... mode>
-    struct KrylovIteration {
-        static constexpr auto algorithm = method;
-        using Problem                   = System;
-        using Work                      = typename Solver::template WorkspaceFor<method, System>;
-
-        System system;
-        int iterations;
-        std::conditional_t<method == LinearMethod::CachedDiagonalPCG, typename Solver::Vector::ReadView, std::nullptr_t> inverse{};
-
-        const auto& matrix() const {
-            if constexpr (method == LinearMethod::MGPCG) return system.op;
-            else return system;
-        }
-
-        template <InitialGuess guess, typename Rhs, typename Field>
-        void solve(Rhs rhs, Field& phi, Work work, SolveStatus* status, cuda::stream_ref stream) const {
-            Solver::template solve<method, guess, mode...>(system, rhs, phi, work, iterations, status, stream, inverse);
-        }
-    };
-
-    template <typename MG>
-    struct MultigridIteration {
-        static constexpr auto algorithm = LinearMethod::Multigrid;
-        using Problem                   = MG;
-        using Work                      = typename MG::Workspace;
-
-        MG system;
-        int cycles;
-
-        const auto& matrix() const { return system.op; }
-
-        template <InitialGuess guess, typename Rhs, typename Field>
-        void solve(Rhs rhs, Field& phi, Work work, SolveStatus* status, cuda::stream_ref stream) const {
-            system.template solve<guess>(rhs, phi, work, cycles, status, stream);
-        }
-    };
-
-    template <typename Domain>
-    struct Projection {
-        using Potential = Field<Domain, FP32, Location::Cell, Storage::Linear, NoGhost>;
-
-        template <typename SolverWorkspace>
-        struct Workspace {
-            static constexpr std::size_t alignment     = SolverWorkspace::alignment;
-            static constexpr std::size_t solver_offset = cuda::round_up(Potential::Memory::byte_count, alignment);
-            static constexpr std::size_t byte_count    = solver_offset + SolverWorkspace::byte_count;
-
-            typename Potential::WriteView rhs;
-            SolverWorkspace solver;
-
-            explicit Workspace(std::byte* storage)
-                : rhs{{reinterpret_cast<float*>(storage)}},
-                  solver(storage + solver_offset) {}
+        template <typename Domain>
+        struct VertexPressureRhs {
+            template <typename Cells, typename Write, typename Target>
+            __device__ static void run(int3 p, VertexPoisson<Domain> op, Cells cells, Write rhs, unsigned fixed, BoundaryValues<float> values, Target target) {
+                if (op.prescribed(p)) {
+                    rhs.store(p, op.boundary_value(p, values));
+                    return;
+                }
+                constexpr auto n   = Domain::resolution;
+                constexpr auto inv = Domain::inverse_spacing;
+                const float weight = ControlVolume<typename VertexPoisson<Domain>::Vector>::weight(p);
+                auto flux          = DifferentialOperators<2>::vertex_flux(cells, p);
+                // Balance each normal before summation. At a natural boundary the
+                // adjacent cell flux cancels and only the pressure load remains.
+                unsigned edges = op.sides(p);
+                while (edges) {
+                    const int i = __ffs(edges) - 1;
+                    edges &= edges - 1;
+                    const auto axis   = Axis(i / 2);
+                    auto& normal      = axis == Axis::X ? flux.x : axis == Axis::Y ? flux.y : flux.z;
+                    const float value = 2.f * weight * values.at(axis, Side(i % 2));
+                    if (fixed & (1u << i)) normal += value;
+                    else normal = -value * op.load_scale[i];
+                }
+                float b = -(flux.x * inv.x + flux.y * inv.y + flux.z * inv.z);
+                if constexpr (std::same_as<Target, float>) b += weight * target;
+                else if constexpr (!std::is_null_pointer_v<Target>) {
+                    static_assert(std::same_as<typename Target::FieldType::Domain, Domain>);
+                    if constexpr (Target::Lattice::location == Location::Vertex) b += weight * target.load(p);
+                    else {
+                        static_assert(Target::Lattice::location == Location::Cell);
+                        float sum = 0.f;
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            const int3 q{p.x - (k & 1), p.y - ((k >> 1) & 1), p.z - (k >> 2)};
+                            if (unsigned(q.x) < n.x && unsigned(q.y) < n.y && unsigned(q.z) < n.z) sum += target.load(q);
+                        }
+                        b += .125f * sum;
+                    }
+                }
+                rhs.store(p, b + op.rhs_shift(p, values));
+            }
         };
 
-        const ProjectionBoundary boundary;
+        struct CorrectCellVelocity {
+            template <typename Cells, typename Read, typename Status>
+            __device__ static void run(int3 p, Cells cells, Read phi, Status status) {
+                if constexpr (requires { status.failed(); }) {
+                    if (status.failed()) return;
+                } else if constexpr (!std::is_null_pointer_v<Status>) {
+                    if (*status != SolveStatus::Success) return;
+                }
+                const auto g = DifferentialOperators<2>::template gradient<Location::Cell>(phi, p);
+                const auto v = cells.load(p);
+                cells.store(p, {v.x - g.x, v.y - g.y, v.z - g.z});
+            }
+        };
+    }
 
+    template <typename Domain, GridArrangement arrangement, typename Coefficient = void>
+        requires (arrangement != GridArrangement::CellVertex || std::is_void_v<Coefficient>)
+    struct Projection {
+        static constexpr bool vertex_pressure = arrangement == GridArrangement::CellVertex;
+        static constexpr auto carrier_layout  = vertex_pressure ? VectorLayout::Cell : VectorLayout::MAC;
+        using Matrix                          = std::conditional_t<vertex_pressure, VertexPoisson<Domain>, CellPoisson<Domain, Coefficient>>;
+        using Potential                       = typename Matrix::Vector;
+
+        const FlowBoundary boundary;
         constexpr explicit Projection(const FlowConditions& conditions)
             : boundary(conditions) {}
 
-        template <FaceReconstruction mode, detail::ProjectionView<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename History>
-        void reconstruct_faces(Cells cells, Faces faces, const BoundaryValues<float>& values, cuda::stream_ref stream, History history) const {
-            cuda::launch(stream, config, detail::reconstruct_faces<mode, Cells, Faces, History>, cells, faces, boundary.fixed, boundary.velocity_values(values), history);
+        template <detail::ProjectionView<Domain, carrier_layout> Carrier, typename Target>
+            requires (std::is_null_pointer_v<Target> || std::same_as<Target, float> || detail::LinearVector<Target, Domain, Location::Cell, false> || (vertex_pressure && detail::LinearVector<Target, Domain, Location::Vertex, false>) )
+        void build_rhs(const Matrix& op, Carrier velocity, typename Potential::WriteView rhs, const BoundaryValues<float>& values, cuda::stream_ref stream, Target target) const {
+            if constexpr (vertex_pressure) ControlVolume<Potential>::template launch<detail::VertexPressureRhs<Domain>>(stream, op, velocity, rhs, boundary.fixed, FlowBoundary::clear_faces(values, boundary.walls), target);
+            else cuda::launch(stream, config, detail::cell_pressure_rhs<Matrix, Carrier, typename Potential::WriteView, Target>, op, velocity, rhs, boundary.pressure_values(values), target);
         }
 
-        template <detail::ProjectionOperator<Domain> Op, detail::ProjectionView<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, true> Write, detail::ProjectionTarget<Domain> Target>
-        void build_rhs(const Op& op, Faces faces, Write rhs, const BoundaryValues<float>& values, cuda::stream_ref stream, Target target) const {
-            cuda::launch(stream, config, detail::projection_rhs<Op, Faces, Write, Target>, op, faces, rhs, boundary.pressure_values(values), target);
+        template <detail::ProjectionVelocity<Domain, carrier_layout> Carrier, typename Cells, typename Status>
+        void correct(const Matrix& op, Carrier velocity, Cells cells, typename Potential::ReadView phi, const BoundaryValues<float>& values, cuda::stream_ref stream, Status status) const {
+            static_assert(arrangement == GridArrangement::CellFace ? detail::ProjectionVelocity<Cells, Domain, VectorLayout::Cell> : std::is_null_pointer_v<Cells>);
+            if constexpr (vertex_pressure) ControlVolume<typename Carrier::Lattice>::template launch<detail::CorrectCellVelocity>(stream, velocity, phi, status);
+            else cuda::launch(stream, config, detail::correct_face_velocity<Matrix, Cells, Carrier, typename Potential::ReadView, Status>, op, cells, velocity, phi, boundary.pressure_values(values), status);
         }
 
-        template <detail::ProjectionOperator<Domain> Op, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, false> Read, typename Status>
-        void correct_faces(const Op& op, Faces faces, Read phi, const BoundaryValues<float>& values, cuda::stream_ref stream, Status status) const {
-            cuda::launch(stream, config, detail::correct_velocity<Op, std::nullptr_t, Faces, Read, Status>, op, nullptr, faces, phi, boundary.pressure_values(values), status);
-        }
-
-        template <detail::ProjectionOperator<Domain> Op, detail::ProjectionVelocity<Domain, VectorLayout::Cell> Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, false> Read, typename Status>
-        void correct_cells(const Op& op, Cells cells, Faces faces, Read phi, const BoundaryValues<float>& values, cuda::stream_ref stream, Status status) const {
-            cuda::launch(stream, config, detail::correct_velocity<Op, Cells, Faces, Read, Status>, op, cells, faces, phi, boundary.pressure_values(values), status);
-        }
-
-        template <InitialGuess guess, ProjectionFaces input_faces, typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Field, typename Iteration, detail::ProjectionTarget<Domain> Target>
-        void project(Cells cells, Faces faces, Rhs& rhs, Field& phi, const Iteration& solver, typename Iteration::Work work, SolveStatus* status, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
-            if constexpr (input_faces == ProjectionFaces::Provided) boundary.prepare_faces(faces, values, stream);
-            else reconstruct_faces<FaceReconstruction::Reconstruct>(cells, faces, values, stream, nullptr);
-            project_prepared(cells, faces, rhs.write_view(), phi, solver, work, status, values, target, stream, guess);
-        }
-
-        template <typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, true> Write, typename Field, typename Iteration, typename Status, detail::ProjectionTarget<Domain> Target>
-        void project_prepared(Cells cells, Faces faces, Write destination, Field& phi, const Iteration& solver, typename Iteration::Work work, Status status, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream, InitialGuess guess) const {
-            const auto& op = solver.matrix();
-            build_rhs(op, faces, destination, values, stream, target);
-            const typename Write::FieldType::ReadView rhs{{destination.memory.data}};
-            const auto result = [&] {
-                if constexpr (std::is_pointer_v<Status>) return status;
-                else return status.result;
-            }();
-            if (guess == InitialGuess::Zero) solver.template solve<InitialGuess::Zero>(rhs, phi, work, result, stream);
-            else solver.template solve<InitialGuess::Existing>(rhs, phi, work, result, stream);
-            if constexpr (std::is_null_pointer_v<Cells>) correct_faces(op, faces, phi.read_view(), values, stream, status);
-            else correct_cells(op, cells, faces, phi.read_view(), values, stream, status);
+        // The caller supplies a prepared velocity and binds the numerical solve.
+        template <detail::ProjectionVelocity<Domain, carrier_layout> Carrier, typename Cells, typename Solve, typename Status, typename Target>
+        void project(const Matrix& op, Carrier velocity, Cells cells, typename Potential::WriteView rhs, Potential& phi, Solve solve, Status status, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
+            build_rhs(op, velocity, rhs, values, stream, target);
+            solve(typename Potential::ReadView{{rhs.memory.data}}, phi);
+            correct(op, velocity, cells, phi.read_view(), values, stream, status);
         }
 
     private:

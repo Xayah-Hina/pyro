@@ -66,10 +66,16 @@ namespace pyro {
             static constexpr std::size_t solution_offset = implicit ? Volume::bytes : 0;
             static constexpr std::size_t inverse_offset  = solution_offset + Volume::bytes;
             static constexpr std::size_t solver_offset   = inverse_offset + (cached ? Volume::bytes : 0);
-            static constexpr std::size_t byte_count() {
-                if constexpr (implicit) return solver_offset + Krylov<typename Lattice::Domain, Real, 256, 4096, Lattice::location>::Workspace::byte_count;
+            static constexpr std::size_t alignment       = 16;
+
+        private:
+            static consteval std::size_t required_bytes() {
+                if constexpr (implicit) return solver_offset + Krylov<Helmholtz<Lattice>, Real>::Workspace::byte_count;
                 else return Volume::bytes;
             }
+
+        public:
+            static constexpr std::size_t byte_count = required_bytes();
         };
 
         template <typename Lattice>
@@ -125,7 +131,7 @@ namespace pyro {
             Work::Volume::template launch<Assemble>(stream, src, rhs.write_view(), matrix, scale, bc.start, bc.end, inverse);
             Solution<typename Read::Lattice> x{reinterpret_cast<float*>(scratch + Work::solution_offset)};
             if constexpr (implicit) {
-                using Solver = Krylov<typename Read::Lattice::Domain, Real, 256, 4096, Read::Lattice::location>;
+                using Solver = Krylov<Helmholtz<typename Read::Lattice>, Real>;
                 typename Solver::Workspace work(scratch + Work::solver_offset);
                 const auto solve = [&](auto diagonal) { Solver::template solve<solver..., InitialGuess::Zero>(matrix, rhs.read_view(), x, work, iterations, status, stream, diagonal); };
                 if constexpr (cached) solve(Solution<typename Read::Lattice>{inverse}.read_view());
@@ -183,10 +189,7 @@ namespace pyro {
         }
 
         template <typename Vector>
-        static constexpr std::size_t byte_count() {
-            if constexpr (Vector::is_packed) return Operator::template Workspace<typename Vector::Packed>::byte_count();
-            else return std::max({Operator::template Workspace<typename Vector::X>::byte_count(), Operator::template Workspace<typename Vector::Y>::byte_count(), Operator::template Workspace<typename Vector::Z>::byte_count()});
-        }
+        using Workspace = ComponentWorkspace<Operator, Vector>;
 
         template <typename Read, typename Write>
         void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, int iterations, SolveStatus* status, float from, float to) const {

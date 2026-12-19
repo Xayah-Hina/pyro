@@ -1,9 +1,8 @@
-#ifndef PYRO_SOLVER_STEP_FORCES_CUH
-#define PYRO_SOLVER_STEP_FORCES_CUH
+#ifndef PYRO_SOLVER_STEP_FORCE_STAGE_CUH
+#define PYRO_SOLVER_STEP_FORCE_STAGE_CUH
 #include "execution.cuh"
-#include "solver/fluid/buoyancy.cuh"
-#include "solver/fluid/confinement.cuh"
 #include "solver/fluid/force.cuh"
+#include "solver/fluid/source.cuh"
 #include "solver/fluid/types.cuh"
 #include "state.cuh"
 #include "types.cuh"
@@ -33,11 +32,11 @@ namespace pyro {
             for (const auto& action : final) action(stage, stage.time.dt, stage.time.at(1.f));
         }
 
-        template <typename... Terms>
-        void add(bool at_end, Terms... terms) {
+        template <bool at_end = false, typename... Terms>
+        void add(Terms... terms) {
             const auto bytes = []<typename Term>(const Term*) constexpr -> std::size_t {
                 using Active = decltype(sample(std::declval<const Term&>(), 0, 0, 0.));
-                if constexpr (requires { Active::template byte_count<typename State::FaceVelocity::ReadView>; }) return Active::template byte_count<typename State::FaceVelocity::ReadView>;
+                if constexpr (requires { Active::template Workspace<typename State::Carrier::ReadView>::byte_count; }) return Active::template Workspace<typename State::Carrier::ReadView>::byte_count;
                 else return 0;
             };
             static_assert(((bytes(static_cast<Terms*>(nullptr)) != 0) + ... + 0) <= 1);
@@ -50,20 +49,20 @@ namespace pyro {
             return [lift, &fields...](int current, int input, double t) { return sample(lift, current, input, t).bind(detail::transport_input(fields, current, input)...); };
         }
 
-        template <VelocityMode mode, typename Source>
-        void add_drive(bool at_end, Source source) {
-            if constexpr (mode == VelocityMode::Target)
+        template <VelocitySourceMode mode, bool at_end = false, typename Source>
+        void add_drive(Source source) {
+            if constexpr (mode == VelocitySourceMode::Target)
                 if (!at_end) {
                     regular.emplace_back([this, source](const StageInput& stage, float dt, double t) {
                         const auto term  = source(t);
                         const auto apply = [&](auto& src, auto& dst) { Force::apply(dst.write_view(), dt, execution.stream, term.derivative(src.read_view())); };
                         apply(state.velocity(stage.input_slot), state.velocity(stage.output_slot));
-                        if constexpr (!State::mac)
-                            if (state.face_prediction == FacePrediction::Independent) apply(state.faces(stage.input_slot), state.faces(stage.output_slot));
+                        if constexpr (State::has_auxiliary_faces)
+                            if (state.advances_faces()) apply(state.carrier(stage.input_slot), state.carrier(stage.output_slot));
                     });
                     return;
                 }
-            add(at_end, source);
+            add<at_end>(source);
         }
 
     private:
@@ -79,13 +78,13 @@ namespace pyro {
         template <typename... Terms>
         void apply_terms(const StageInput& stage, float dt, const Terms&... terms) {
             const auto prepare = [&]<typename Term>(const Term& term) {
-                if constexpr (requires { Term::template byte_count<typename State::FaceVelocity::ReadView>; }) return term.prepare(state.faces(stage.input_slot).read_view(), execution.scratch.data(), execution.stream);
+                if constexpr (requires { Term::template Workspace<typename State::Carrier::ReadView>::byte_count; }) return term.prepare(state.carrier(stage.input_slot).read_view(), execution.scratch.data(), execution.stream);
                 else return term;
             };
             const auto apply = [&](const auto&... active) {
                 Force::apply(state.velocity(stage.output_slot).write_view(), dt, execution.stream, active...);
-                if constexpr (!State::mac)
-                    if (state.face_prediction == FacePrediction::Independent) Force::apply(state.faces(stage.output_slot).write_view(), dt, execution.stream, active...);
+                if constexpr (State::has_auxiliary_faces)
+                    if (state.advances_faces()) Force::apply(state.carrier(stage.output_slot).write_view(), dt, execution.stream, active...);
             };
             apply(prepare(terms)...);
         }
