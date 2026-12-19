@@ -77,7 +77,7 @@ namespace pyro {
         template <typename... Coefficients>
         PressureStage(const FlowConditions& conditions, Method settings, InitialGuess guess, StepExecution& execution, Coefficients... coefficient)
             : projection(conditions),
-              system(settings.template assemble<Matrix>(FlowBoundary::pressure_conditions(conditions), coefficient...)),
+              system(settings.template assemble<Matrix>(Projector::pressure_conditions(conditions), coefficient...)),
               iterations(settings.iterations),
               regular_guess(guess),
               phi(execution.stream, execution.pool),

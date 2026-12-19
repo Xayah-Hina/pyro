@@ -13,7 +13,6 @@
 #include <type_traits>
 
 namespace pyro {
-    // Scale the compatibility test to cancellation in the original FP32 data.
     __device__ inline bool incompatible_mode(double sum, double norm) { return fabs(sum) > 64. * FLT_EPSILON * norm; }
 
     namespace detail {
@@ -107,8 +106,6 @@ namespace pyro {
             }
         };
 
-        // A mode alternating in two free axes is invisible to all three gradient
-        // components. Each slice has its own amplitude in the remaining axis.
         template <bool dual, typename Op, typename View, typename Rhs>
         __global__ void vertex_moments(Op op, View field, Rhs rhs, VertexMoment* moments, const bool* enabled) {
             if (enabled && !*enabled) return;
@@ -184,8 +181,7 @@ namespace pyro {
                 const float sx    = p.x & 1 ? -1.f : 1.f;
                 const float sy    = p.y & 1 ? -1.f : 1.f;
                 const float sz    = p.z & 1 ? -1.f : 1.f;
-                // The fully alternating mode belongs to all three plane families.
-                const double v = global.constant - 2. * sx * sy * sz * global.mode + sy * sz * moments[p.x].mode + sx * sz * moments[n.x + 1 + p.y].mode + sx * sy * moments[n.x + n.y + 2 + p.z].mode;
+                const double v    = global.constant - 2. * sx * sy * sz * global.mode + sy * sz * moments[p.x].mode + sx * sz * moments[n.x + 1 + p.y].mode + sx * sy * moments[n.x + n.y + 2 + p.z].mode;
                 x.store(p, static_cast<float>(x.load(p) - (dual ? Op::Volume::weight(p) : 1.f) * v));
             }
         };

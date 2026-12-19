@@ -58,7 +58,6 @@ add_library(pyro_solver STATIC
         solver/fluid/integration.cuh
         solver/fluid/flow_boundary.cuh
         solver/fluid/trajectory.cuh
-        solver/fluid/advection_boundary.cuh
         solver/fluid/advection.cuh
         solver/fluid/flux.cuh
         solver/fluid/face_prediction.cuh

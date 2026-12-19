@@ -58,7 +58,6 @@ namespace pyro {
     struct DifferentialOperators {
         using Scheme = Difference<accuracy>;
 
-        // Gradient of the trilinear vertex interpolant at a cell center.
         template <Location destination, typename View>
             requires (accuracy == 2 && destination == Location::Cell && View::Lattice::location == Location::Vertex)
         __device__ static float3 gradient(View field, int3 p) {
@@ -74,7 +73,6 @@ namespace pyro {
             return {.25f * h.x * ((b - a) + (d - c) + (f - e) + (l - g)), .25f * h.y * ((c - a) + (d - b) + (g - e) + (l - f)), .25f * h.z * ((e - a) + (f - b) + (g - c) + (l - d))};
         }
 
-        // Keep quarter-face contributions separate until boundary fluxes are included.
         template <typename View>
             requires (accuracy == 2 && View::FieldType::vector_layout == VectorLayout::Cell)
         __device__ static float3 vertex_flux(View velocity, int3 p) {

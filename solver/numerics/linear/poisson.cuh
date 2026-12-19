@@ -276,7 +276,6 @@ namespace pyro {
             }
         }
 
-        // A pair of unanchored axes admits alternating slice modes.
         bool singular() const { return (anchors & (anchors - 1u)) == 0; }
 
         __device__ static unsigned sides(int3 p) { return (p.x == 0) | ((p.x == n.x) << 1) | ((p.y == 0) << 2) | ((p.y == n.y) << 3) | ((p.z == 0) << 4) | ((p.z == n.z) << 5); }
@@ -345,8 +344,6 @@ namespace pyro {
         }
 
     private:
-        // G^T G is the sum of three tensor products. In the derivative axis
-        // use [-1,2,-1], in both transverse axes use [1,2,1]/4.
         template <bool interior, typename Sample>
         __device__ static float row(int3 p, float center, Sample sample) {
             const float fx = interior || (p.x && p.x != n.x) ? 2.f : 1.f;

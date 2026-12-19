@@ -2,6 +2,7 @@
 #define PYRO_SOLVER_FLUID_PROJECTION_CUH
 #include "flow_boundary.cuh"
 #include "solver/core/block.cuh"
+#include "solver/grid/boundary.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/differential_operators.cuh"
 #include "solver/numerics/linear/poisson.cuh"
@@ -80,9 +81,7 @@ namespace pyro {
                 constexpr auto inv = Domain::inverse_spacing;
                 const float weight = ControlVolume<typename VertexPoisson<Domain>::Vector>::weight(p);
                 auto flux          = DifferentialOperators<2>::vertex_flux(cells, p);
-                // Balance each normal before summation. At a natural boundary the
-                // adjacent cell flux cancels and only the pressure load remains.
-                unsigned edges = op.sides(p);
+                unsigned edges     = op.sides(p);
                 while (edges) {
                     const int i = __ffs(edges) - 1;
                     edges &= edges - 1;
@@ -139,21 +138,30 @@ namespace pyro {
         constexpr explicit Projection(const FlowConditions& conditions)
             : boundary(conditions) {}
 
+        static constexpr BoundaryConditions pressure_conditions(const FlowConditions& conditions) {
+            const auto face = [&](Axis axis, Side side) -> FaceCondition {
+                const auto rule = conditions.at(axis, side);
+                if (rule.kind == FlowCondition::PressureDirichlet) return {Condition::Dirichlet};
+                if (rule.kind == FlowCondition::PressureRobin) return {Condition::Robin, rule.a, rule.b};
+                return {Condition::Neumann};
+            };
+            return {face(Axis::X, Side::Low), face(Axis::X, Side::High), face(Axis::Y, Side::Low), face(Axis::Y, Side::High), face(Axis::Z, Side::Low), face(Axis::Z, Side::High)};
+        }
+
         template <detail::ProjectionView<Domain, carrier_layout> Carrier, typename Target>
             requires (std::is_null_pointer_v<Target> || std::same_as<Target, float> || detail::LinearVector<Target, Domain, Location::Cell, false> || (vertex_pressure && detail::LinearVector<Target, Domain, Location::Vertex, false>) )
         void build_rhs(const Matrix& op, Carrier velocity, typename Potential::WriteView rhs, const BoundaryValues<float>& values, cuda::stream_ref stream, Target target) const {
-            if constexpr (vertex_pressure) ControlVolume<Potential>::template launch<detail::VertexPressureRhs<Domain>>(stream, op, velocity, rhs, boundary.fixed, FlowBoundary::clear_faces(values, boundary.walls), target);
-            else cuda::launch(stream, config, detail::cell_pressure_rhs<Matrix, Carrier, typename Potential::WriteView, Target>, op, velocity, rhs, boundary.pressure_values(values), target);
+            if constexpr (vertex_pressure) ControlVolume<Potential>::template launch<detail::VertexPressureRhs<Domain>>(stream, op, velocity, rhs, boundary.fixed, pressure_values(values), target);
+            else cuda::launch(stream, config, detail::cell_pressure_rhs<Matrix, Carrier, typename Potential::WriteView, Target>, op, velocity, rhs, pressure_values(values), target);
         }
 
         template <detail::ProjectionVelocity<Domain, carrier_layout> Carrier, typename Cells, typename Status>
         void correct(const Matrix& op, Carrier velocity, Cells cells, typename Potential::ReadView phi, const BoundaryValues<float>& values, cuda::stream_ref stream, Status status) const {
             static_assert(arrangement == GridArrangement::CellFace ? detail::ProjectionVelocity<Cells, Domain, VectorLayout::Cell> : std::is_null_pointer_v<Cells>);
             if constexpr (vertex_pressure) ControlVolume<typename Carrier::Lattice>::template launch<detail::CorrectCellVelocity>(stream, velocity, phi, status);
-            else cuda::launch(stream, config, detail::correct_face_velocity<Matrix, Cells, Carrier, typename Potential::ReadView, Status>, op, cells, velocity, phi, boundary.pressure_values(values), status);
+            else cuda::launch(stream, config, detail::correct_face_velocity<Matrix, Cells, Carrier, typename Potential::ReadView, Status>, op, cells, velocity, phi, pressure_values(values), status);
         }
 
-        // The caller supplies a prepared velocity and binds the numerical solve.
         template <detail::ProjectionVelocity<Domain, carrier_layout> Carrier, typename Cells, typename Solve, typename Status, typename Target>
         void project(const Matrix& op, Carrier velocity, Cells cells, typename Potential::WriteView rhs, Potential& phi, Solve solve, Status status, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
             build_rhs(op, velocity, rhs, values, stream, target);
@@ -163,6 +171,8 @@ namespace pyro {
 
     private:
         static constexpr auto config = Block3D::config(Domain::resolution);
+
+        constexpr BoundaryValues<float> pressure_values(BoundaryValues<float> values) const { return FlowBoundary::clear_faces(values, vertex_pressure ? boundary.walls : boundary.fixed); }
     };
 }
 #endif

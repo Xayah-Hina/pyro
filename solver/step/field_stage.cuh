@@ -3,6 +3,7 @@
 #include "execution.cuh"
 #include "solver/fluid/advection.cuh"
 #include "solver/fluid/diffusion.cuh"
+#include "solver/fluid/flow_boundary.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/source.cuh"
 #include "solver/fluid/types.cuh"
@@ -160,10 +161,7 @@ namespace pyro {
             workspace_bytes = std::max(workspace_bytes, Op::template Workspace<std::remove_reference_t<decltype(fields[0])>, method>::byte_count);
             transports.emplace_back([this, &fields, &exterior](StepTime time, std::byte* scratch) {
                 const int n   = state.current;
-                const auto bc = [&](float fraction) {
-                    if constexpr (requires { exterior.interval(0.f, fraction); }) return FluxBoundary{exterior.interval(0.f, fraction).next, boundary.walls};
-                    else return FluxBoundary{exterior, boundary.walls};
-                };
+                const auto bc = [&](float fraction) { return FluxBoundary::at(exterior, boundary.walls, fraction); };
                 with_carrier<carrier>([&](auto frame) { Op::template advance<method>(detail::transport_input(fields, n, n), fields[1 - n].write_view(), frame, time.dt, scratch, execution.stream, bc); });
             });
         }
@@ -201,7 +199,8 @@ namespace pyro {
                         };
                         (sink(active), ...);
                     }
-                    Op::apply(detail::transport_input(fields, n, n), src, dst, state.carrier(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, {exterior, boundary.walls}, decay);
+                    const auto bc = FluxBoundary::at(exterior, boundary.walls, stage.scheme.input_fraction);
+                    Op::apply(detail::transport_input(fields, n, n), src, dst, state.carrier(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, bc, decay);
                     if constexpr (sizeof...(Terms)) ControlVolume<typename Slots::Field>::template launch<ContinuousSource>(execution.stream, src, dst, stage.dt(), stage.scheme.input_fraction, active...);
                 };
                 advance(sample(terms, stage.time, stage.scheme.input_fraction)...);

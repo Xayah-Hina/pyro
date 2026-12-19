@@ -189,7 +189,6 @@ namespace pyro {
         }
     };
 
-    // Components run serially and reuse storage, including packed vector fields.
     template <typename Operator, typename Vector>
     struct ComponentWorkspace {
         template <Axis axis>

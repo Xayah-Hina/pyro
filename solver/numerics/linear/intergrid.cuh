@@ -54,7 +54,6 @@ namespace pyro {
                 const auto p         = index;
                 const unsigned sides = (p.x == 0) | ((p.x == n.x) << 1) | ((p.y == 0) << 2) | ((p.y == n.y) << 3) | ((p.z == 0) << 4) | ((p.z == n.z) << 5);
                 if (sides & fixed) return 0.f;
-                // The integrated vertex equations use R = P^T / 8.
                 if constexpr (restrict_to_coarse) {
                     constexpr auto n = Read::Lattice::active_box.extent;
                     float sum        = 0.f;

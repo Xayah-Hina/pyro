@@ -22,6 +22,12 @@ namespace pyro {
     struct FluxBoundary {
         BoundaryValues<float> exterior{};
         unsigned walls{};
+
+        template <typename Values>
+        static FluxBoundary at(const Values& values, unsigned walls, float fraction) {
+            if constexpr (std::same_as<Values, TransportValues<float>>) return {values.at(fraction), walls};
+            else return {values, walls};
+        }
     };
 
     template <typename Lattice, Axis axis>

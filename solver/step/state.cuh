@@ -1,11 +1,12 @@
 #ifndef PYRO_SOLVER_STEP_STATE_CUH
 #define PYRO_SOLVER_STEP_STATE_CUH
-#include "solver/fluid/advection_boundary.cuh"
 #include "solver/fluid/face_prediction.cuh"
+#include "solver/fluid/flow_boundary.cuh"
 #include "solver/fluid/integration.cuh"
+#include "solver/fluid/trajectory.cuh"
+#include "solver/fluid/types.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
-#include "types.cuh"
 #include <concepts>
 #include <cuda/memory_pool>
 #include <cuda/stream>
@@ -41,7 +42,7 @@ namespace pyro {
 
         FieldType slots[2];
         std::optional<FieldType> intermediate, split;
-        AdvectionValues<typename FieldType::Value> exterior{};
+        TransportValues<typename FieldType::Value> exterior{};
 
         FieldState(cuda::stream_ref stream, cuda::device_memory_pool& pool)
             : slots{{stream, pool}, {stream, pool}} {}

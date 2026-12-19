@@ -4,6 +4,7 @@
 #include "solver/fluid/advection.cuh"
 #include "solver/fluid/diffusion.cuh"
 #include "solver/fluid/face_prediction.cuh"
+#include "solver/fluid/flow_boundary.cuh"
 #include "solver/fluid/flux.cuh"
 #include "solver/fluid/integration.cuh"
 #include "solver/fluid/types.cuh"
@@ -24,7 +25,7 @@ namespace pyro {
         State& state;
         const FlowConditions conditions;
         const AdvectionBoundary<true> boundary;
-        AdvectionValues<float3> exterior{};
+        TransportValues<float3> exterior{};
         std::function<BoundaryValues<float3>(double)> sample_exterior;
         StepExecution& execution;
         std::size_t workspace_bytes{};
@@ -43,8 +44,6 @@ namespace pyro {
             }
         }
 
-        // Prediction yields the primary velocity. Reconstruct the fluxes only
-        // after forces and viscosity have produced the final provisional field.
         void prepare_projection(const StageInput& stage, const BoundaryValues<float>& values, bool initial = false) {
             const auto slot = stage.output_slot;
             if constexpr (State::arrangement == GridArrangement::CellVertex) {
@@ -156,7 +155,8 @@ namespace pyro {
             const auto src     = field<face>(stage.base_slot).read_view();
             const auto dst     = field<face>(stage.output_slot).write_view();
             const auto carrier = state.trace_velocity(stage.input_slot);
-            const auto values  = method == Integration::Midpoint ? exterior.interval(0.f, stage.scheme.output_fraction) : exterior;
+            auto values        = exterior;
+            if constexpr (method == Integration::Midpoint) values.next = exterior.at(stage.scheme.output_fraction);
             if constexpr (Op::corrected) {
                 using F = typename decltype(dst)::FieldType;
                 typename Op::template Workspace<F, F, reuse> work(execution.scratch.data());

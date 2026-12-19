@@ -49,7 +49,7 @@ namespace pyro {
             static constexpr auto h    = Domain::spacing;
             static constexpr int3 resolution{n.x / ratio, n.y / ratio, n.z / ratio};
             static constexpr float3 origin = Domain::origin;
-            static constexpr float3 spacing{h.x * ratio, h.y* ratio, h.z* ratio};
+            static constexpr float3 spacing{h.x * ratio, h.y * ratio, h.z * ratio};
         };
     }
 

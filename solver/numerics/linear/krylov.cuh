@@ -122,7 +122,6 @@ namespace pyro {
             }
         };
 
-        // Removing the mean annihilates every constant residual, including nonzero ones.
         struct ProjectedResidual {
             T sum{};
             float low{FLT_MAX}, high{-FLT_MAX};
@@ -317,7 +316,6 @@ namespace pyro {
             }
         };
 
-        // A vanishing recursive residual can hide an incompatible RHS or loss of precision.
         template <typename Rhs, typename Read>
         struct VerifyZero {
             using Partial = unsigned;
@@ -392,7 +390,6 @@ namespace pyro {
                     Reduce::template apply<true>(Product{op, work}, work.state, work.scratch, stream, nullptr);
                     Reduce::template apply<true>(Update<projected, reproject, decltype(solution.write_view()), Precondition>{dst, work, precondition}, work.state, work.scratch, stream, nullptr);
                     if constexpr (reproject) {
-                        // Project the new residual before preconditioning and computing rho.
                         if (!multigrid || i + 1 < iterations) Nullspace::project_residual(op, typename Vector::WriteView{{work.residual}}, work.scratch, stream, nullptr, nullptr, &work.state->enabled);
                         if constexpr (!multigrid) Reduce::template apply<true>(PreconditionedProducts<false, false, false, Precondition>{work, precondition}, work.state, work.scratch, stream, nullptr);
                     }

@@ -3,7 +3,13 @@
 #include "solver/grid/boundary.cuh"
 #include "solver/grid/types.cuh"
 #include "types.cuh"
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
 #include <cuda/launch>
+#include <cuda/std/array>
+#include <cuda/std/bit>
 #include <cuda/stream>
 
 namespace pyro {
@@ -20,6 +26,32 @@ namespace pyro {
     };
 
     using FlowConditions = BoundaryValues<FlowFace>;
+
+    template <typename T>
+    struct TransportValues {
+        BoundaryValues<T> current, next;
+
+        BoundaryValues<T> at(float time) const {
+            if (time == 0.f) return current;
+            if (time == 1.f) return next;
+            const auto mix = [&](T x, T y) {
+                auto a       = std::bit_cast<std::array<float, sizeof(T) / sizeof(float)>>(x);
+                const auto b = std::bit_cast<std::array<float, sizeof(T) / sizeof(float)>>(y);
+                for (std::size_t i = 0; i < a.size(); ++i) a[i] = std::lerp(a[i], b[i], time);
+                return std::bit_cast<T>(a);
+            };
+            return {mix(current.x_low, next.x_low), mix(current.x_high, next.x_high), mix(current.y_low, next.y_low), mix(current.y_high, next.y_high), mix(current.z_low, next.z_low), mix(current.z_high, next.z_high)};
+        }
+
+        __device__ T at(Axis axis, Side side, float time) const {
+            const auto a = cuda::std::bit_cast<cuda::std::array<float, sizeof(T) / sizeof(float)>>(current.at(axis, side));
+            const auto b = cuda::std::bit_cast<cuda::std::array<float, sizeof(T) / sizeof(float)>>(next.at(axis, side));
+            cuda::std::array<float, sizeof(T) / sizeof(float)> result;
+#pragma unroll
+            for (int i = 0; i < static_cast<int>(a.size()); ++i) result[i] = time == 1.f ? b[i] : fmaf(time, b[i] - a[i], a[i]);
+            return cuda::std::bit_cast<T>(result);
+        }
+    };
 
     namespace detail {
         template <Axis axis, typename Face>
@@ -62,17 +94,6 @@ namespace pyro {
             return values;
         }
 
-        static constexpr BoundaryConditions pressure_conditions(const FlowConditions& conditions) {
-            const auto face = [&](Axis axis, Side side) -> FaceCondition {
-                const auto rule = conditions.at(axis, side);
-                if (rule.kind == FlowCondition::PressureDirichlet) return {Condition::Dirichlet};
-                if (rule.kind == FlowCondition::PressureRobin) return {Condition::Robin, rule.a, rule.b};
-                return {Condition::Neumann};
-            };
-            return {face(Axis::X, Side::Low), face(Axis::X, Side::High), face(Axis::Y, Side::Low), face(Axis::Y, Side::High), face(Axis::Z, Side::Low), face(Axis::Z, Side::High)};
-        }
-
-        constexpr BoundaryValues<float> pressure_values(BoundaryValues<float> values) const { return clear_faces(values, fixed); }
         constexpr BoundaryValues<float> velocity_values(BoundaryValues<float> values) const { return clear_faces(values, walls | ~fixed); }
 
         template <typename Faces>

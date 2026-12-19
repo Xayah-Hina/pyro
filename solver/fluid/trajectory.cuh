@@ -55,8 +55,6 @@ namespace pyro {
     template <typename Field>
     concept TrajectoryTexture = TrajectoryTextureLattice<typename Field::ReadView::Lattice> || TrajectoryTextureLattice<typename Field::X>;
 
-    // A center field has no samples on the physical faces. Each time level
-    // carries its own prescribed outward normal speeds for tracing.
     template <typename Read>
     struct CellCarrier {
         using FieldType = typename Read::FieldType;
