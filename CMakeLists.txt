@@ -47,7 +47,6 @@ add_library(pyro_solver STATIC
         solver/numerics/difference.cuh
         solver/numerics/differential_operators.cuh
 
-        solver/numerics/linear/solve_control.cuh
         solver/numerics/linear/poisson.cuh
         solver/numerics/linear/helmholtz.cuh
         solver/numerics/linear/mean.cuh

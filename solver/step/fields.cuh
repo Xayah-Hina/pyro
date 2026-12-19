@@ -35,7 +35,7 @@ namespace pyro {
             }
         };
 
-        std::size_t workspace_bytes{}, report_bytes{};
+        std::size_t workspace_bytes{};
         State& state;
         StepExecution& execution;
         const AdvectionBoundary<false> boundary;
@@ -203,21 +203,20 @@ namespace pyro {
         }
 
         template <Splitting splitting, typename Slots, typename Source>
-        void use_diffusion(unsigned id, Slots& fields, Source source, auto budget) {
+        void use_diffusion(unsigned id, Slots& fields, Source source, int iterations) {
             using Op        = std::remove_cvref_t<decltype(source(StepTime{}))>;
             using F         = std::remove_reference_t<decltype(fields[0])>;
             workspace_bytes = std::max(workspace_bytes, Op::template Workspace<F>::byte_count());
-            if constexpr (Op::implicit) report_bytes = std::max(report_bytes, sizeof(typename Op::Report));
             if constexpr (splitting == Splitting::Strang) fields.half.emplace(execution.stream, execution.pool);
-            const auto diffuse = [this, &fields, source, budget, id](StepTime time, bool before) {
+            const auto diffuse = [this, &fields, source, iterations, id](StepTime time, bool before) {
                 const int n   = state.current;
-                auto* report  = reinterpret_cast<typename Op::Report*>(execution.diffusion.data());
+                auto* status  = execution.results.data();
                 const auto op = source(time);
                 if constexpr (splitting == Splitting::Strang) {
-                    if (before) op.apply(fields[n].read_view(), fields.half->write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, budget, report, 0.f, .5f);
-                    else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, budget, report, .5f, 1.f);
-                } else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), time.dt, execution.scratch.data(), execution.stream, budget, report, 0.f, 1.f);
-                if constexpr (Op::implicit) execution.template record_diffusion<typename Op::Report>(StepOperation::Diffusion, before ? -1 : StageCoefficients::count(integrator), id);
+                    if (before) op.apply(fields[n].read_view(), fields.half->write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, iterations, status, 0.f, .5f);
+                    else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, iterations, status, .5f, 1.f);
+                } else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), time.dt, execution.scratch.data(), execution.stream, iterations, status, 0.f, 1.f);
+                if constexpr (Op::implicit) execution.record_diffusion(StepOperation::Diffusion, before ? -1 : StageCoefficients::count(integrator), id);
             };
             if constexpr (splitting == Splitting::Strang) before.emplace_back([diffuse](StepTime time) { diffuse(time, true); });
             after.emplace_back([diffuse](StepTime time) { diffuse(time, false); });

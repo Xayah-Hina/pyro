@@ -4,15 +4,13 @@
 #include "mean.cuh"
 #include "poisson.cuh"
 #include "relaxation.cuh"
-#include "solve_control.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
 #include <array>
 #include <concepts>
 #include <cstddef>
-#include <cuda/algorithm>
 #include <cuda/cmath>
-#include <cuda/std/span>
+#include <cuda/std/cmath>
 #include <cuda/stream>
 #include <tuple>
 #include <type_traits>
@@ -59,8 +57,6 @@ namespace pyro {
             float omega      = method == RelaxationMethod::WeightedJacobi ? 2.f / 3.f : 1.f;
         };
 
-        using Report = SolveReport<T>;
-
         struct Workspace;
 
         const Operator<0> op;
@@ -79,26 +75,26 @@ namespace pyro {
               coarse(make_coarse(conditions, beta, std::make_index_sequence<levels - 1>{})) {}
 
         template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
-        void solve_fixed(Rhs rhs, FieldType& solution, Workspace work, FixedBudget budget, Report* report, cuda::stream_ref stream) const {
-            solve<guess>(rhs, solution.write_view(), work, budget, report, nullptr, stream);
-        }
-
-        template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
-        void solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance<T> budget, Report& host, cuda::stream_ref stream) const {
-            solve<guess>(rhs, solution.write_view(), work, budget, work.report, &host, stream);
-        }
-
-        template <InitialGuess guess, detail::PoissonCell<Domain, false> Rhs, detail::RelaxationField<Operator<0>> FieldType>
-        [[nodiscard]] Report solve_until(Rhs rhs, FieldType& solution, Workspace work, Tolerance<T> budget, cuda::stream_ref stream) const {
-            Report host{};
-            solve_until<guess>(rhs, solution, work, budget, host, stream);
-            return host;
+        void solve(Rhs rhs, FieldType& solution, Workspace work, int cycles, SolveStatus* status, cuda::stream_ref stream) const {
+            constexpr bool zero = guess == InitialGuess::Zero;
+            const auto dst      = solution.write_view();
+            if constexpr (zero)
+                if (cycles == 0) solution.fill(0.f, stream);
+            if (op.has_constant_nullspace) {
+                if constexpr (!zero) Mean<0>::remove(dst, work.mean, work.scratch, stream, nullptr);
+                Mean<0>::compute(rhs, work.rhs_mean, work.scratch, stream, nullptr);
+            }
+            for (int i = 0; i < cycles; ++i) {
+                if (zero && i == 0) fine_cycle<true>(rhs, dst, work, stream, nullptr);
+                else fine_cycle<false>(rhs, dst, work, stream, nullptr);
+            }
+            Mean<0>::Reduce::template apply<false>(SolutionStatus<decltype(solution.read_view())>{solution.read_view()}, status, work.scratch, stream, nullptr);
         }
 
         template <detail::PoissonCell<Domain, false> Rhs, detail::PoissonCell<Domain, true> Write, typename Guard>
         void apply_preconditioner(Rhs residual, Write correction, Workspace work, cuda::stream_ref stream, Guard enabled) const {
-            if (op.has_constant_nullspace) Mean<0>::compute(residual, &work.report->rhs_mean, work.scratch, stream, enabled);
-            fine_cycle<true>(residual, correction, work, &work.report->rhs_mean, stream, enabled);
+            if (op.has_constant_nullspace) Mean<0>::compute(residual, work.rhs_mean, work.scratch, stream, enabled);
+            fine_cycle<true>(residual, correction, work, stream, enabled);
         }
 
         template <detail::PoissonCell<Domain, false> Rhs, typename Outer, detail::PoissonCell<Domain, true> Write, typename Guard>
@@ -106,57 +102,17 @@ namespace pyro {
             cycle<0, true, true, true>(op, residual, correction, work, stream, enabled);
         }
 
-        struct Statistics {
-            T rhs{}, rhs_squared{}, squared{};
-
-            __device__ void operator+=(const Statistics& other) {
-                rhs += other.rhs;
-                rhs_squared += other.rhs_squared;
-                squared += other.squared;
-            }
-        };
-
-        template <bool initial, bool zero, typename Rhs, typename Write>
-        struct Inspect {
-            using Partial = Statistics;
-            Operator<0> matrix;
-            Rhs rhs;
-            Write solution;
-            int cycles;
-            T absolute, relative;
-            bool tolerance, last;
-
-            __device__ void accumulate(Partial& sum, unsigned i) const {
-                const int3 index = Mean<0>::index(i);
-                const float b    = rhs.load(index);
-                if constexpr (initial) {
-                    sum.rhs += T(b);
-                    sum.rhs_squared += T(b) * T(b);
-                }
-                float r = b;
-                if constexpr (zero) {
-                    if (tolerance || last) solution.store(index, 0.f);
-                } else {
-                    const typename Write::FieldType::ReadView x{{solution.memory.data}};
-                    r -= matrix.apply(x, index);
-                }
-                sum.squared += T(r) * T(r);
-            }
-
-            __device__ void finish(const Partial& sum, Report& report) const {
-                constexpr T count = T(Mean<0>::count);
-                report.iterations = cycles;
-                report.true_rms   = cuda::std::sqrt(sum.squared / count);
-                if constexpr (initial) {
-                    report.rhs_mean = sum.rhs / count;
-                    report.rhs_rms  = cuda::std::sqrt(sum.rhs_squared / count);
-                }
-                const T threshold = cuda::std::fmax(absolute, relative * report.rhs_rms);
-                report.assess(threshold, matrix.has_constant_nullspace, tolerance, last);
-            }
-        };
-
     private:
+        template <typename Read>
+        struct SolutionStatus {
+            using Partial = unsigned;
+            Read solution;
+
+            __device__ void accumulate(unsigned& invalid, unsigned i) const { invalid += !cuda::std::isfinite(solution.load(Mean<0>::index(i))); }
+
+            __device__ void finish(unsigned invalid, SolveStatus& status) const { status = invalid ? SolveStatus::Breakdown : SolveStatus::Success; }
+        };
+
         template <int level>
         struct CoarseLevel {
             Operator<level> op;
@@ -175,8 +131,8 @@ namespace pyro {
         const decltype(make_coarse({}, typename Operator<0>::Beta{}, std::make_index_sequence<levels - 1>{})) coarse;
 
         template <bool zero, typename Rhs, typename Write, typename Guard>
-        void fine_cycle(Rhs rhs, Write solution, Workspace work, const T* rhs_mean, cuda::stream_ref stream, Guard enabled) const {
-            if (op.has_constant_nullspace) cycle<0, zero, true, false>(op, detail::ProjectedRhs<Rhs, T>{rhs, rhs_mean}, solution, work, stream, enabled);
+        void fine_cycle(Rhs rhs, Write solution, Workspace work, cuda::stream_ref stream, Guard enabled) const {
+            if (op.has_constant_nullspace) cycle<0, zero, true, false>(op, detail::ProjectedRhs<Rhs, T>{rhs, work.rhs_mean}, solution, work, stream, enabled);
             else cycle<0, zero, false, false>(op, rhs, solution, work, stream, enabled);
         }
 
@@ -243,40 +199,6 @@ namespace pyro {
             }
             if constexpr (projected && !defer_projection) Mean<level>::remove(solution, work.mean, work.scratch, stream, enabled);
         }
-
-        template <InitialGuess guess, typename Rhs, typename Write, typename Budget>
-        void solve(Rhs rhs, Write solution, Workspace work, Budget budget, Report* report, Report* host, cuda::stream_ref stream) const {
-            constexpr bool tolerance = std::same_as<Budget, Tolerance<T>>;
-            constexpr bool zero      = guess == InitialGuess::Zero;
-            int limit;
-            T absolute{}, relative{};
-            if constexpr (tolerance) {
-                limit    = budget.max_iterations;
-                absolute = budget.absolute;
-                relative = budget.relative;
-            } else limit = budget.iterations;
-
-            const auto inspect = [&]<bool initial>(int cycles) {
-                Mean<0>::Reduce::template apply<false>(Inspect < initial, initial && zero, Rhs, Write > {op, rhs, solution, cycles, absolute, relative, tolerance, cycles == limit}, report, work.scratch, stream, nullptr);
-                if constexpr (tolerance) {
-                    cuda::copy_bytes(stream, cuda::std::span{report, 1}, cuda::std::span{host, 1}, {.src_access_order = cuda::source_access_order::stream});
-                    stream.sync();
-                    return host->status != SolveStatus::Running;
-                } else return false;
-            };
-            if constexpr (!zero)
-                if (op.has_constant_nullspace) Mean<0>::remove(solution, work.mean, work.scratch, stream, nullptr);
-            if (inspect.template operator()<true>(0)) return;
-            for (int i = 0; i < limit; ++i) {
-                if (zero && i == 0) fine_cycle<true>(rhs, solution, work, &report->rhs_mean, stream, nullptr);
-                else fine_cycle<false>(rhs, solution, work, &report->rhs_mean, stream, nullptr);
-                if constexpr (tolerance)
-                    if (i + 1 < limit && (i + 1) % budget.check_interval != 0) continue;
-                if constexpr (!tolerance)
-                    if (i + 1 < limit) continue;
-                if (inspect.template operator()<false>(i + 1)) return;
-            }
-        }
     };
 
     template <typename GridType, int levels, IntergridMethod interpolation, RelaxationMethod method, typename Coefficient, typename T, ColorMapping mapping>
@@ -294,19 +216,19 @@ namespace pyro {
             return result;
         }();
         static constexpr std::size_t vector_bytes  = offsets.back();
-        static constexpr std::size_t scratch_bytes = Mean<0>::Reduce::template byte_count<Statistics>;
-        static constexpr std::size_t byte_count    = vector_bytes + scratch_bytes + sizeof(Report) + sizeof(T);
+        static constexpr std::size_t scratch_bytes = Mean<0>::scratch_bytes;
+        static constexpr std::size_t byte_count    = vector_bytes + scratch_bytes + 2 * sizeof(T);
 
         std::byte* storage;
         std::byte* scratch;
-        Report* report;
+        T* rhs_mean;
         T* mean;
 
         explicit Workspace(std::byte* storage)
             : storage(storage),
               scratch(storage + vector_bytes),
-              report(reinterpret_cast<Report*>(scratch + scratch_bytes)),
-              mean(reinterpret_cast<T*>(report + 1)) {}
+              rhs_mean(reinterpret_cast<T*>(scratch + scratch_bytes)),
+              mean(rhs_mean + 1) {}
     };
 }
 #endif

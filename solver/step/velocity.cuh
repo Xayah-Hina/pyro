@@ -26,7 +26,7 @@ namespace pyro {
         AdvectionValues<float3> exterior{};
         std::function<BoundaryValues<float3>(double)> sample_exterior;
         StepExecution& execution;
-        std::size_t workspace_bytes{}, report_bytes{};
+        std::size_t workspace_bytes{};
         std::optional<Splitting> split;
         float viscosity{};
         BoundaryValues<float> start_values{}, end_values{};
@@ -82,9 +82,9 @@ namespace pyro {
         }
 
         template <typename Op>
-        void use_viscosity(float coefficient, std::optional<Splitting> splitting, FixedBudget budget) {
+        void use_viscosity(float coefficient, std::optional<Splitting> splitting, int iterations) {
             viscosity  = coefficient;
-            iterations = budget;
+            this->iterations = iterations;
             split      = splitting;
             if constexpr (!Op::implicit) {
                 rate = &VelocityStage::viscosity_rate<Op>;
@@ -92,7 +92,7 @@ namespace pyro {
                     accumulate = &VelocityStage::add_viscosity<Op>;
                     return;
                 }
-            } else report_bytes = 3 * sizeof(typename Op::Report);
+            }
             workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Velocity>());
             if constexpr (!mac)
                 if (state.face_prediction == FacePrediction::Independent) workspace_bytes = std::max(workspace_bytes, Viscosity<Op>::template byte_count<Faces>());
@@ -120,7 +120,7 @@ namespace pyro {
         void (VelocityStage::*accumulate)(const StageInput&){};
         void (VelocityStage::*diffuse)(int, int, int, float, float, float){};
         bool momentum{};
-        FixedBudget iterations{};
+        int iterations{};
         void (VelocityStage::*transport)(const StageInput&){};
         void (VelocityStage::*transport_faces)(const StageInput&){};
         float (VelocityStage::*rate)() const {};
@@ -173,13 +173,13 @@ namespace pyro {
         template <typename Op>
         void apply_viscosity(int input, int output, int index, float dt, float from, float to) {
             const Viscosity<Op> op(viscosity, conditions, start_values, end_values);
-            auto* report = reinterpret_cast<typename Op::Report*>(execution.diffusion.data());
-            op.apply(state.velocity(input).read_view(), state.velocity(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
-            if constexpr (Op::implicit) execution.template record_diffusion<typename Op::Report>(StepOperation::Viscosity, index, 0);
+            auto* status = execution.results.data();
+            op.apply(state.velocity(input).read_view(), state.velocity(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, status, from, to);
+            if constexpr (Op::implicit) execution.record_diffusion(StepOperation::Viscosity, index, 0);
             if constexpr (!mac)
                 if (state.face_prediction == FacePrediction::Independent) {
-                    op.apply(state.faces(input).read_view(), state.faces(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, report, from, to);
-                    if constexpr (Op::implicit) execution.template record_diffusion<typename Op::Report>(StepOperation::FaceViscosity, index, 0);
+                    op.apply(state.faces(input).read_view(), state.faces(output).write_view(), dt, execution.scratch.data(), execution.stream, iterations, status, from, to);
+                    if constexpr (Op::implicit) execution.record_diffusion(StepOperation::FaceViscosity, index, 0);
                 }
         }
     };

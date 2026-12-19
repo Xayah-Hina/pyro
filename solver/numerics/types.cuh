@@ -7,6 +7,7 @@ namespace pyro {
     enum struct Slope : unsigned char { Unlimited, Minmod, Mc, VanLeer, Superbee };
 
     enum struct InitialGuess : unsigned char { Zero, Existing };
+    enum struct SolveStatus : unsigned char { Success, IncompatibleRhs, Breakdown };
     enum struct LinearMethod : unsigned char { CG, DiagonalPCG, CachedDiagonalPCG, MGPCG, Multigrid };
     enum struct IntergridMethod : unsigned char { PiecewiseConstant, Trilinear };
     enum struct RelaxationMethod : unsigned char { Jacobi, WeightedJacobi, RedBlackGaussSeidel, RedBlackSOR };

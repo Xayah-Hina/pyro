@@ -6,7 +6,6 @@
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/linear/helmholtz.cuh"
 #include "solver/numerics/linear/krylov.cuh"
-#include "solver/numerics/linear/solve_control.cuh"
 #include "solver/numerics/types.cuh"
 #include "types.cuh"
 #include <algorithm>
@@ -58,7 +57,6 @@ namespace pyro {
     struct Diffusion {
         static constexpr bool implicit = method != DiffusionMethod::Explicit;
         static constexpr bool cached   = ((solver == LinearMethod::CachedDiagonalPCG) || ...);
-        using Report                   = std::conditional_t<implicit, SolveReport<Real>, void>;
         static constexpr float theta   = !implicit ? 0.f : method == DiffusionMethod::CrankNicolson ? .5f : 1.f;
 
         template <typename Lattice>
@@ -112,11 +110,11 @@ namespace pyro {
         void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream) const
             requires (!implicit)
         {
-            apply(src, dst, dt, scratch, stream, nullptr, nullptr, 0.f, 1.f);
+            apply(src, dst, dt, scratch, stream, 0, nullptr, 0.f, 1.f);
         }
 
-        template <typename Read, typename Write, typename Iterations>
-        void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, Iterations budget, Report* report, float from, float to) const {
+        template <typename Read, typename Write>
+        void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, int iterations, SolveStatus* status, float from, float to) const {
             using Work        = Workspace<typename Read::Lattice>;
             const float scale = coefficient * dt;
             const Helmholtz<typename Read::Lattice> matrix{boundary.conditions, theta * scale};
@@ -129,13 +127,7 @@ namespace pyro {
             if constexpr (implicit) {
                 using Solver = Krylov<typename Read::Lattice::Domain, Real, 256, 4096, Read::Lattice::location>;
                 typename Solver::Workspace work(scratch + Work::solver_offset);
-                const auto solve = [&](auto diagonal) {
-                    if constexpr (std::same_as<Iterations, FixedBudget>) {
-                        Solver::template solve_fixed<solver..., InitialGuess::Zero>(matrix, rhs.read_view(), x, work, budget, report, stream, diagonal);
-                    } else {
-                        Solver::template solve_until<solver..., InitialGuess::Zero>(matrix, rhs.read_view(), x, work, budget, *report, stream, diagonal);
-                    }
-                };
+                const auto solve = [&](auto diagonal) { Solver::template solve<solver..., InitialGuess::Zero>(matrix, rhs.read_view(), x, work, iterations, status, stream, diagonal); };
                 if constexpr (cached) solve(Solution<typename Read::Lattice>{inverse}.read_view());
                 else solve(nullptr);
             }
@@ -170,7 +162,6 @@ namespace pyro {
 
     template <typename Operator>
     struct Viscosity {
-        using Report                   = typename Operator::Report;
         static constexpr bool implicit = Operator::implicit;
         std::array<Operator, 3> components;
 
@@ -197,13 +188,9 @@ namespace pyro {
             else return std::max({Operator::template Workspace<typename Vector::X>::byte_count(), Operator::template Workspace<typename Vector::Y>::byte_count(), Operator::template Workspace<typename Vector::Z>::byte_count()});
         }
 
-        template <typename Read, typename Write, typename Iterations>
-        void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, Iterations budget, Report* reports, float from, float to) const {
-            const auto pass = [&]<Axis axis>() {
-                Report* report = nullptr;
-                if constexpr (implicit) report = reports + int(axis);
-                components[int(axis)].apply(Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), dt, scratch, stream, budget, report, from, to);
-            };
+        template <typename Read, typename Write>
+        void apply(Read src, Write dst, float dt, std::byte* scratch, cuda::stream_ref stream, int iterations, SolveStatus* status, float from, float to) const {
+            const auto pass = [&]<Axis axis>() { components[int(axis)].apply(Channel<axis, Read>::select(src), Channel<axis, Write>::select(dst), dt, scratch, stream, iterations, implicit ? status + int(axis) : nullptr, from, to); };
             pass.template operator()<Axis::X>();
             pass.template operator()<Axis::Y>();
             pass.template operator()<Axis::Z>();

@@ -10,6 +10,7 @@
 #include "step/velocity.cuh"
 #include <algorithm>
 #include <concepts>
+#include <cuda/buffer>
 
 namespace pyro {
     template <typename State, Integration method, typename Pressure>
@@ -17,7 +18,6 @@ namespace pyro {
     struct Step {
         using Domain                = typename State::Domain;
         using Velocity              = typename State::Velocity;
-        static constexpr bool fixed = Pressure::fixed;
 
         State& state;
         StepExecution execution;
@@ -41,19 +41,17 @@ namespace pyro {
 
         std::size_t prepare() {
             const auto bytes = std::max({velocity.workspace_bytes, forces.workspace_bytes, pressure.workspace_bytes, fields.workspace_bytes});
-            execution.prepare(bytes, std::max(velocity.report_bytes, fields.report_bytes), fixed);
+            execution.scratch = cuda::make_buffer<std::byte>(execution.stream, execution.pool.as_ref(), bytes, cuda::no_init);
             return bytes;
         }
 
-        template <Submission submission, typename Boundary, typename Target>
-            requires (fixed || submission == Submission::Checked)
+        template <typename Boundary, typename Target>
         void advance(StepTime time, const Boundary& boundary, Target target) {
             constexpr int count = StageCoefficients::count(method);
             const int current   = state.current;
             const int next      = 1 - current;
             const bool strang   = velocity.split == Splitting::Strang;
             const int base      = strang ? detail::split_slot : current;
-            execution.checked   = submission == Submission::Checked;
 
             const auto values = [&](float fraction) {
                 if constexpr (std::same_as<Boundary, BoundaryValues<float>>) return boundary;

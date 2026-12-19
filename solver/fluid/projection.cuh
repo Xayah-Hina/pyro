@@ -7,7 +7,6 @@
 #include "solver/numerics/linear/krylov.cuh"
 #include "solver/numerics/linear/multigrid.cuh"
 #include "solver/numerics/linear/poisson.cuh"
-#include "solver/numerics/linear/solve_control.cuh"
 #include "solver/numerics/types.cuh"
 #include <concepts>
 #include <cstddef>
@@ -102,7 +101,7 @@ namespace pyro {
             if constexpr (requires { status.failed(); }) {
                 if (status.failed()) return;
             } else if constexpr (!std::is_null_pointer_v<Status>) {
-                if (solve_failed(*status)) return;
+                if (*status != SolveStatus::Success) return;
             }
 
             const int3 index = cuda::gpu_thread.index_as<int>(cuda::grid, config);
@@ -134,16 +133,14 @@ namespace pyro {
         }
     }
 
-    template <LinearMethod method, typename Solver, typename System, typename Budget, MultigridProjection... mode>
+    template <LinearMethod method, typename Solver, typename System, MultigridProjection... mode>
     struct KrylovIteration {
         static constexpr auto algorithm = method;
-        static constexpr bool fixed     = std::same_as<Budget, FixedBudget>;
         using Problem                   = System;
-        using Report                    = typename Solver::Report;
         using Work                      = typename Solver::template WorkspaceFor<method, System>;
 
         System system;
-        Budget budget;
+        int iterations;
         std::conditional_t<method == LinearMethod::CachedDiagonalPCG, typename Solver::Vector::ReadView, std::nullptr_t> inverse{};
 
         const auto& matrix() const {
@@ -151,42 +148,26 @@ namespace pyro {
             else return system;
         }
 
-        template <InitialGuess guess, typename Rhs, typename Field, typename Output>
-        auto solve(Rhs rhs, Field& phi, Work work, Output output, cuda::stream_ref stream) const {
-            if constexpr (fixed) {
-                Solver::template solve_fixed<method, guess, mode...>(system, rhs, phi, work, budget, output, stream, inverse);
-                return output;
-            } else if constexpr (std::is_null_pointer_v<Output>) return Solver::template solve_until<method, guess, mode...>(system, rhs, phi, work, budget, stream, inverse);
-            else {
-                Solver::template solve_until<method, guess, mode...>(system, rhs, phi, work, budget, *output, stream, inverse);
-                return *output;
-            }
+        template <InitialGuess guess, typename Rhs, typename Field>
+        void solve(Rhs rhs, Field& phi, Work work, SolveStatus* status, cuda::stream_ref stream) const {
+            Solver::template solve<method, guess, mode...>(system, rhs, phi, work, iterations, status, stream, inverse);
         }
     };
 
-    template <typename MG, typename Budget>
+    template <typename MG>
     struct MultigridIteration {
         static constexpr auto algorithm = LinearMethod::Multigrid;
-        static constexpr bool fixed     = std::same_as<Budget, FixedBudget>;
         using Problem                   = MG;
-        using Report                    = typename MG::Report;
         using Work                      = typename MG::Workspace;
 
         MG system;
-        Budget budget;
+        int cycles;
 
         const auto& matrix() const { return system.op; }
 
-        template <InitialGuess guess, typename Rhs, typename Field, typename Output>
-        auto solve(Rhs rhs, Field& phi, Work work, Output output, cuda::stream_ref stream) const {
-            if constexpr (fixed) {
-                system.template solve_fixed<guess>(rhs, phi, work, budget, output, stream);
-                return output;
-            } else if constexpr (std::is_null_pointer_v<Output>) return system.template solve_until<guess>(rhs, phi, work, budget, stream);
-            else {
-                system.template solve_until<guess>(rhs, phi, work, budget, *output, stream);
-                return *output;
-            }
+        template <InitialGuess guess, typename Rhs, typename Field>
+        void solve(Rhs rhs, Field& phi, Work work, SolveStatus* status, cuda::stream_ref stream) const {
+            system.template solve<guess>(rhs, phi, work, cycles, status, stream);
         }
     };
 
@@ -233,28 +214,26 @@ namespace pyro {
             cuda::launch(stream, config, detail::correct_velocity<Op, Cells, Faces, Read, Status>, op, cells, faces, phi, boundary.pressure_values(values), status);
         }
 
-        template <InitialGuess guess, ProjectionFaces input_faces, typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Field, typename Iteration, typename Output, detail::ProjectionTarget<Domain> Target>
-        auto project(Cells cells, Faces faces, Rhs& rhs, Field& phi, const Iteration& solver, typename Iteration::Work work, Output output, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
+        template <InitialGuess guess, ProjectionFaces input_faces, typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, typename Rhs, typename Field, typename Iteration, detail::ProjectionTarget<Domain> Target>
+        void project(Cells cells, Faces faces, Rhs& rhs, Field& phi, const Iteration& solver, typename Iteration::Work work, SolveStatus* status, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream) const {
             if constexpr (input_faces == ProjectionFaces::Provided) boundary.prepare_faces(faces, values, stream);
             else reconstruct_faces<FaceReconstruction::Reconstruct>(cells, faces, values, stream, nullptr);
-            const auto status = [&] {
-                if constexpr (Iteration::fixed) return &output->status;
-                else return nullptr;
-            }();
-            return project_prepared(cells, faces, rhs.write_view(), phi, solver, work, output, values, target, stream, guess, status);
+            project_prepared(cells, faces, rhs.write_view(), phi, solver, work, status, values, target, stream, guess);
         }
 
-        template <typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, true> Write, typename Field, typename Iteration, typename Output, detail::ProjectionTarget<Domain> Target, typename Status>
-        auto project_prepared(Cells cells, Faces faces, Write destination, Field& phi, const Iteration& solver, typename Iteration::Work work, Output output, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream, InitialGuess guess, Status status) const {
+        template <typename Cells, detail::ProjectionVelocity<Domain, VectorLayout::MAC> Faces, detail::PoissonCell<Domain, true> Write, typename Field, typename Iteration, typename Status, detail::ProjectionTarget<Domain> Target>
+        void project_prepared(Cells cells, Faces faces, Write destination, Field& phi, const Iteration& solver, typename Iteration::Work work, Status status, const BoundaryValues<float>& values, Target target, cuda::stream_ref stream, InitialGuess guess) const {
             const auto& op = solver.matrix();
             build_rhs(op, faces, destination, values, stream, target);
             const typename Write::FieldType::ReadView rhs{{destination.memory.data}};
-            const auto report = guess == InitialGuess::Zero ? solver.template solve<InitialGuess::Zero>(rhs, phi, work, output, stream) : solver.template solve<InitialGuess::Existing>(rhs, phi, work, output, stream);
-            if constexpr (!Iteration::fixed)
-                if (solve_failed(report.status)) return report;
+            const auto result = [&] {
+                if constexpr (std::is_pointer_v<Status>) return status;
+                else return status.result;
+            }();
+            if (guess == InitialGuess::Zero) solver.template solve<InitialGuess::Zero>(rhs, phi, work, result, stream);
+            else solver.template solve<InitialGuess::Existing>(rhs, phi, work, result, stream);
             if constexpr (std::is_null_pointer_v<Cells>) correct_faces(op, faces, phi.read_view(), values, stream, status);
             else correct_cells(op, cells, faces, phi.read_view(), values, stream, status);
-            return report;
         }
 
     private:

@@ -1,12 +1,10 @@
 #ifndef PYRO_SOLVER_SIMULATION_CUH
 #define PYRO_SOLVER_SIMULATION_CUH
 #include "grid/types.cuh"
-#include "step/types.cuh"
 #include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstdint>
-#include <cuda/buffer>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 #include <functional>
@@ -77,7 +75,6 @@ namespace pyro {
                 }
             }
 
-            auto readback      = cuda::make_pinned_buffer<decltype(execution.failure)>(execution.stream, Solver::fixed ? 1 : 0, decltype(execution.failure){});
             simulation.advance = [&](Duration duration) {
                 const auto* steps    = std::get_if<unsigned>(&duration);
                 const unsigned count = steps ? *steps : std::numeric_limits<unsigned>::max();
@@ -90,17 +87,11 @@ namespace pyro {
                         else return interval;
                     }();
                     const auto dt             = static_cast<float>(std::min(double(requested), remaining));
-                    constexpr auto submission = Solver::fixed ? Submission::Async : Submission::Checked;
-                    solver.template advance<submission>({time, dt}, boundary, target);
+                    solver.advance({time, dt}, boundary, target);
                     time = !steps && dt == static_cast<float>(remaining) ? end : time + dt;
                 }
-                if constexpr (Solver::fixed) execution.copy_status_async(*readback.data());
             };
-            simulation.check = [&] {
-                execution.stream.sync();
-                if constexpr (Solver::fixed) readback.data()->raise();
-                else execution.failure.raise();
-            };
+            simulation.check = [&] { execution.check(); };
 
             execute(simulation);
         }

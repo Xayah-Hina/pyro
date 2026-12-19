@@ -5,54 +5,42 @@
 #include "solver/numerics/types.cuh"
 #include "state.cuh"
 #include "types.cuh"
-#include <cuda/buffer>
 #include <optional>
-#include <type_traits>
 #include <utility>
-#include <variant>
 
 namespace pyro {
-    template <typename First, typename... Methods>
+    template <typename Method>
     struct PressureStage {
-        using Domain                = typename First::Problem::Domain;
-        using Potential             = typename Projection<Domain>::Potential;
-        static constexpr bool fixed = First::fixed;
-        static_assert(((Methods::fixed == fixed) && ...));
+        using Domain                                 = typename Method::Problem::Domain;
+        using Potential                              = typename Projection<Domain>::Potential;
+        using Workspace                              = typename Projection<Domain>::template Workspace<typename Method::Work>;
+        static constexpr std::size_t workspace_bytes = Workspace::byte_count;
 
         const Projection<Domain> projection;
         Potential phi;
         std::optional<Potential> inverse;
         InitialGuess regular_guess{};
-        std::size_t workspace_bytes{};
 
         PressureStage(const FlowConditions& conditions, StepExecution& execution)
             : projection(conditions),
               phi(execution.stream, execution.pool),
-              execution(execution),
-              reports(execution.stream, execution.pool.as_ref()) {}
+              execution(execution) {}
 
-        template <typename Method>
         void configure(Method method, InitialGuess guess) {
-            using Report = typename Method::Report;
             if constexpr (Method::algorithm == LinearMethod::CachedDiagonalPCG) {
                 auto& diagonal = inverse.emplace(execution.stream, execution.pool);
                 method.matrix().inverse_diagonal(diagonal.write_view(), execution.stream);
                 method.inverse = diagonal.read_view();
             }
-            solver.emplace(std::in_place_type<Method>, std::move(method));
-            regular_guess   = guess;
-            workspace_bytes = Projection<Domain>::template Workspace<typename Method::Work>::byte_count;
-            if constexpr (fixed) reports = cuda::make_buffer<std::byte>(execution.stream, execution.pool.as_ref(), sizeof(Report), cuda::no_init);
-            else pinned.emplace(cuda::make_pinned_buffer<std::byte>(execution.stream, sizeof(Report), cuda::no_init));
+            solver.emplace(std::move(method));
+            regular_guess = guess;
         }
 
         template <typename State, typename Target>
         void initialize(State& state, bool project_initial, const BoundaryValues<float>& values, Target target, InitialGuess guess = InitialGuess::Zero) {
             const StageInput initial{{}, {}, 0, state.current, state.current, state.current, true};
-            if (project_initial) {
-                execution.checked = true;
-                project(state, initial, values, target, guess);
-            } else {
+            if (project_initial) project(state, initial, values, target, guess);
+            else {
                 if (regular_guess == InitialGuess::Existing) phi.fill(0.f, execution.stream);
                 prepare_faces(state, initial, values, true);
             }
@@ -85,38 +73,18 @@ namespace pyro {
             const auto faces  = prepare_faces(state, stage, values, initial.has_value());
             const auto guess  = initial.value_or(regular_guess);
             const auto number = execution.submitted + !initial;
-            const auto stream = execution.stream;
-
-            std::visit(
-                [&](const auto& iteration) {
-                    using Method = std::remove_cvref_t<decltype(iteration)>;
-                    using Report = typename Method::Report;
-                    const typename Projection<Domain>::template Workspace<typename Method::Work> work(execution.scratch.data());
-                    auto* report     = reinterpret_cast<Report*>(fixed ? reports.data() : pinned->data());
-                    const auto cells = [&] {
-                        if constexpr (State::mac) return nullptr;
-                        else return state.velocity(stage.output_slot).write_view();
-                    }();
-                    const auto status = [&] {
-                        if constexpr (fixed) return detail::StepStatus<Report>{report, execution.failures.data(), number, stage.index};
-                        else return nullptr;
-                    }();
-                    projection.project_prepared(cells, faces, work.rhs, phi, iteration, work.solver, report, values, target, stream, guess, status);
-                    if constexpr (fixed) {
-                        if (execution.checked) execution.check();
-                    } else {
-                        execution.failure.record(*report, StepOperation::Pressure, number, stage.index, 0, 0);
-                        execution.failure.raise();
-                    }
-                },
-                *solver);
+            const Workspace work(execution.scratch.data());
+            const auto cells = [&] {
+                if constexpr (State::mac) return nullptr;
+                else return state.velocity(stage.output_slot).write_view();
+            }();
+            const detail::StepStatus status{execution.results.data(), execution.failures.data(), number, stage.index};
+            projection.project_prepared(cells, faces, work.rhs, phi, *solver, work.solver, status, values, target, execution.stream, guess);
         }
 
     private:
         StepExecution& execution;
-        std::optional<std::variant<First, Methods...>> solver;
-        cuda::device_buffer<std::byte> reports;
-        std::optional<decltype(cuda::make_pinned_buffer<std::byte>(std::declval<cuda::stream_ref>(), std::size_t{}, cuda::no_init))> pinned;
+        std::optional<Method> solver;
     };
 }
 #endif

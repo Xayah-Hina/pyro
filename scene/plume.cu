@@ -22,7 +22,7 @@ namespace pyro {
 
         using Krylov64    = Krylov<Domain, double, 256, 4096, Location::Cell>;
         using Multigrid64 = Multigrid<Domain, 6, IntergridMethod::Trilinear, RelaxationMethod::WeightedJacobi, void, double, ColorMapping::CompactX>;
-        using MGPCG       = KrylovIteration<LinearMethod::MGPCG, Krylov64, Multigrid64, FixedBudget, MultigridProjection::Fused>;
+        using MGPCG       = KrylovIteration<LinearMethod::MGPCG, Krylov64, Multigrid64, MultigridProjection::Fused>;
         using Solver      = Step<MacState<Faces>, Integration::Euler, PressureStage<MGPCG>>;
     }
 
@@ -46,7 +46,7 @@ namespace pyro {
 
         const auto& bc = step.pressure.projection.boundary.pressure;
         constexpr Multigrid64::Smoothing smoothing{2, 32, 2.f / 3.f};
-        step.pressure.configure(MGPCG{Multigrid64{bc, smoothing}, {6}}, InitialGuess::Existing);
+        step.pressure.configure(MGPCG{Multigrid64{bc, smoothing}, 6}, InitialGuess::Existing);
 
         step.fields.use_advection<Advection<AdvectionMethod::BFECC, Filter::CatmullRom, Limiter::Revert, 2>, Trace, Filter::Trilinear, CarrierTime::New>(smoke, smoke.exterior);
         step.fields.use_advection<Advection<AdvectionMethod::MacCormack, Filter::Trilinear, Limiter::Clamp, 2>, Trace, Filter::Trilinear, CarrierTime::New>(temperature, temperature.exterior);
