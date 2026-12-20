@@ -2,10 +2,11 @@
 #define PYRO_SOLVER_NUMERICS_DIFFERENTIAL_OPERATORS_CUH
 #include "difference.cuh"
 #include "solver/core/block.cuh"
+#include "solver/core/memory.cuh"
 #include "solver/grid/control_volume.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
-#include "solver/grid/vector_field.cuh"
 #include <concepts>
 #include <cuda/launch>
 #include <cuda/std/array>

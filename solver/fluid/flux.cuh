@@ -2,21 +2,25 @@
 #define PYRO_SOLVER_FLUID_FLUX_CUH
 #include "flow_boundary.cuh"
 #include "integration.cuh"
+#include "solver/grid/boundary.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/reconstruction.cuh"
-#include "solver/numerics/types.cuh"
 #include "types.cuh"
-#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cuda/cmath>
-#include <cuda/std/array>
 #include <cuda/std/limits>
 #include <cuda/stream>
+#include <cuda_runtime.h>
+#include <type_traits>
 
 namespace pyro {
+    enum struct Convection : unsigned char { Conservative, Advective, Skew };
+    enum struct FluxLimit : unsigned char { None, Positive, Bounded };
     enum struct FluxStorage : unsigned char { Recomputed, Stored };
 
     struct FluxBoundary {

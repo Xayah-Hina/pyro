@@ -22,7 +22,7 @@ namespace pyro {
 
     enum struct Precision { Single, Half };
 
-    struct FieldView {
+    struct OutputFieldView {
         const void* data{};
         cudaSurfaceObject_t surface{};
         int row_stride{}, slice_stride{};
@@ -39,7 +39,7 @@ namespace pyro {
         GridArrangement arrangement;
         Duration stop;
         const int& current;
-        std::array<FieldView, 2> output;
+        std::array<OutputFieldView, 2> output;
         const std::uint64_t& step;
         double time{};
         std::function<void(Duration)> advance;

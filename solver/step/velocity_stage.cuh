@@ -5,13 +5,13 @@
 #include "solver/fluid/diffusion.cuh"
 #include "solver/fluid/face_prediction.cuh"
 #include "solver/fluid/flow_boundary.cuh"
-#include "solver/fluid/flux.cuh"
-#include "solver/fluid/integration.cuh"
 #include "solver/fluid/types.cuh"
-#include "solver/numerics/types.cuh"
+#include "solver/grid/boundary.cuh"
+#include "solver/grid/types.cuh"
+#include "solver/numerics/sampling.cuh"
 #include "state.cuh"
-#include "types.cuh"
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <optional>
 
@@ -166,7 +166,8 @@ namespace pyro {
 
         template <typename Op, bool face>
         void momentum_step(const StageInput& stage) {
-            Op::apply(field<face>(stage.base_slot).read_view(), field<face>(stage.input_slot).read_view(), field<face>(stage.output_slot).write_view(), state.carrier(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, exterior.current, boundary.walls);
+            const auto values = sample_exterior ? exterior.current : exterior.at(stage.scheme.input_fraction);
+            Op::apply(field<face>(stage.base_slot).read_view(), field<face>(stage.input_slot).read_view(), field<face>(stage.output_slot).write_view(), state.carrier(stage.input_slot).read_view(), stage.scheme, stage.time.dt, execution.scratch.data(), execution.stream, values, boundary.walls);
         }
 
         template <typename Op>

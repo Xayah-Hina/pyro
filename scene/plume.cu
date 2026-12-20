@@ -1,12 +1,26 @@
+#include "solver/core/memory.cuh"
+#include "solver/fluid/advection.cuh"
+#include "solver/fluid/flow_boundary.cuh"
 #include "solver/fluid/force.cuh"
 #include "solver/fluid/source.cuh"
+#include "solver/fluid/trajectory.cuh"
+#include "solver/fluid/types.cuh"
+#include "solver/grid/boundary.cuh"
+#include "solver/grid/field.cuh"
 #include "solver/grid/grid.cuh"
+#include "solver/grid/types.cuh"
+#include "solver/grid/vector_field.cuh"
+#include "solver/numerics/sampling.cuh"
 #include "solver/numerics/types.cuh"
 #include "solver/simulation.cuh"
 #include "solver/step.cuh"
+#include "solver/step/field_stage.cuh"
+#include "solver/step/pressure_stage.cuh"
+#include "solver/step/state.cuh"
 #include <cuda/devices>
 #include <cuda/memory_pool>
 #include <cuda/stream>
+#include <cuda_runtime_api.h>
 #include <functional>
 #include <stdexcept>
 

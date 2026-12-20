@@ -1,8 +1,12 @@
 #ifndef PYRO_SOLVER_STEP_ADAPTIVE_STEP_CUH
 #define PYRO_SOLVER_STEP_ADAPTIVE_STEP_CUH
+#include "solver/core/memory.cuh"
 #include "solver/core/reduction.cuh"
 #include "solver/fluid/flux.cuh"
+#include "solver/fluid/types.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
 #include <algorithm>
 #include <cmath>
@@ -18,8 +22,6 @@ namespace pyro {
     struct StepLimits {
         float max_dt, displacement, outflow;
         float stage_rate{}, split_rate{};
-
-        static float fixed(float dt, double remaining) { return static_cast<float>(std::min(double(dt), remaining)); }
     };
 
     template <typename State>
@@ -64,7 +66,7 @@ namespace pyro {
             float rate = limits.stage_rate;
             if (cell_flux || face_flux) rate += std::max(cell_flux ? r.cell_outflow : 0.f, face_flux ? r.face_outflow : 0.f) / limits.outflow;
             const float inverse = std::max({1.f / limits.max_dt, rate, limits.split_rate, r.displacement / limits.displacement});
-            return StepLimits::fixed(1.f / inverse, remaining);
+            return static_cast<float>(std::min(double(1.f / inverse), remaining));
         }
 
         struct Rates {

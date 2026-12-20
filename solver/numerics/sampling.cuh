@@ -1,16 +1,15 @@
 #ifndef PYRO_SOLVER_NUMERICS_SAMPLING_CUH
 #define PYRO_SOLVER_NUMERICS_SAMPLING_CUH
 #include "solver/grid/boundary.cuh"
-#include "solver/grid/field.cuh"
 #include "solver/grid/types.cuh"
-#include "types.cuh"
-#include <cfloat>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda_runtime.h>
 #include <type_traits>
 
 namespace pyro {
+    enum struct Filter : unsigned char { Nearest, Trilinear, CatmullRom, MonotoneCubic };
+
     template <Filter filter>
     struct Interpolation {
         static constexpr int lower = filter == Filter::CatmullRom || filter == Filter::MonotoneCubic ? 1 : 0;
@@ -82,12 +81,6 @@ namespace pyro {
         }
     };
 
-    template <typename T>
-    struct SampleBounds {
-        T minimum, maximum;
-        T linear{};
-    };
-
     template <Filter filter, bool interior_fast_path>
     struct Sampler {
         static constexpr int lower = Interpolation<filter>::lower;
@@ -118,50 +111,6 @@ namespace pyro {
             requires std::is_void_v<typename View::Lattice>
         __device__ static float3 sample(View field, float3 point, const cuda::std::array<Boundary<float>, 3>& boundaries, const cuda::std::array<Values, 3>& values) {
             return {sample(field.x, point, boundaries[0], values[0]), sample(field.y, point, boundaries[1], values[1]), sample(field.z, point, boundaries[2], values[2])};
-        }
-
-        template <bool reconstruct, Axis axis, typename View, typename Rules>
-            requires (filter == Filter::Trilinear)
-        __device__ static auto neighborhood(View field, float3 point, const Rules& rules) {
-            if constexpr (std::is_void_v<typename View::Lattice>) {
-                const auto x = neighborhood<reconstruct, Axis::X>(field.x, point, rules);
-                const auto y = neighborhood<reconstruct, Axis::Y>(field.y, point, rules);
-                const auto z = neighborhood<reconstruct, Axis::Z>(field.z, point, rules);
-                return SampleBounds<float3>{{x.minimum, y.minimum, z.minimum}, {x.maximum, y.maximum, z.maximum}, {x.linear, y.linear, z.linear}};
-            } else {
-                constexpr int channels = field_channels<typename View::FieldType>;
-                constexpr auto n       = View::Lattice::active_box.extent;
-                const Stencil stencil{View::Lattice::Domain::template grid_to_index<View::Lattice::location>(point), n};
-                cuda::std::array<float, channels> low, high;
-#pragma unroll
-                for (int c = 0; c < channels; ++c) {
-                    low[c]  = FLT_MAX;
-                    high[c] = -FLT_MAX;
-                }
-
-                const auto read = [&](int3 index) {
-                    const auto value = [&] {
-                        if constexpr (interior_fast_path)
-                            if (stencil.interior(n)) return field.load(index);
-                        return rules.template load<axis>(field, index, nullptr);
-                    }();
-                    const auto data = cuda::std::bit_cast<cuda::std::array<float, channels>>(value);
-#pragma unroll
-                    for (int c = 0; c < channels; ++c) {
-                        low[c]  = fminf(low[c], data[c]);
-                        high[c] = fmaxf(high[c], data[c]);
-                    }
-                    return value;
-                };
-
-                typename View::FieldType::Value linear{};
-                if constexpr (reconstruct) linear = stencil.evaluate(read);
-                else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) read({stencil.x.base + (i & 1), stencil.y.base + ((i >> 1) & 1), stencil.z.base + (i >> 2)});
-                }
-                return SampleBounds<typename View::FieldType::Value>{cuda::std::bit_cast<typename View::FieldType::Value>(low), cuda::std::bit_cast<typename View::FieldType::Value>(high), linear};
-            }
         }
 
         template <typename View>

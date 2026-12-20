@@ -1,12 +1,13 @@
 #ifndef PYRO_SOLVER_FLUID_FORCE_CUH
 #define PYRO_SOLVER_FLUID_FORCE_CUH
 #include "solver/core/block.cuh"
+#include "solver/core/memory.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/difference.cuh"
 #include "solver/numerics/transfer.cuh"
-#include "source_region.cuh"
-#include "types.cuh"
+#include "source.cuh"
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -16,6 +17,9 @@
 #include <type_traits>
 
 namespace pyro {
+    enum struct ForceDirection : unsigned char { X, Y, Z, Vector };
+    enum struct BuoyancyMode : unsigned char { Temperature, Smoke, Combined };
+
     namespace detail {
         template <Axis axis, typename Write, typename... Terms>
         __global__ void apply_forces(Block3D::Config config, Write target, IndexBox box, float dt, Terms... terms) {

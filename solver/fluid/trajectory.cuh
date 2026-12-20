@@ -1,19 +1,21 @@
 #ifndef PYRO_SOLVER_FLUID_TRAJECTORY_CUH
 #define PYRO_SOLVER_FLUID_TRAJECTORY_CUH
+#include "flow_boundary.cuh"
 #include "solver/core/block.cuh"
+#include "solver/core/memory.cuh"
 #include "solver/grid/boundary.cuh"
+#include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/sampling.cuh"
-#include "solver/numerics/types.cuh"
-#include "types.cuh"
 #include <concepts>
 #include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/stream>
 #include <cuda_runtime.h>
-#include <type_traits>
 
 namespace pyro {
+    enum struct TraceMethod : unsigned char { Euler, Midpoint, Heun, Kutta3, RK4 };
     enum struct TraceDirection : unsigned char { Forward, Backward };
     enum struct TraceEvent : unsigned char { Interior, WallContact, Inflow, Outflow };
 
@@ -54,13 +56,6 @@ namespace pyro {
 
     template <typename Field>
     concept TrajectoryTexture = TrajectoryTextureLattice<typename Field::ReadView::Lattice> || TrajectoryTextureLattice<typename Field::X>;
-
-    template <typename Read>
-    struct CellCarrier {
-        using FieldType = typename Read::FieldType;
-        Read velocity;
-        BoundaryValues<float> normal;
-    };
 
     template <TrajectoryTexture Field>
         requires (Field::vector_layout == VectorLayout::MAC)

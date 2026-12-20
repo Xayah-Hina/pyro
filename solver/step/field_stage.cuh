@@ -1,25 +1,34 @@
 #ifndef PYRO_SOLVER_STEP_FIELD_STAGE_CUH
 #define PYRO_SOLVER_STEP_FIELD_STAGE_CUH
 #include "execution.cuh"
+#include "solver/core/memory.cuh"
 #include "solver/fluid/advection.cuh"
-#include "solver/fluid/diffusion.cuh"
 #include "solver/fluid/flow_boundary.cuh"
 #include "solver/fluid/flux.cuh"
+#include "solver/fluid/integration.cuh"
 #include "solver/fluid/source.cuh"
+#include "solver/fluid/trajectory.cuh"
 #include "solver/fluid/types.cuh"
+#include "solver/grid/boundary.cuh"
+#include "solver/grid/control_volume.cuh"
+#include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
-#include "solver/numerics/types.cuh"
+#include "solver/numerics/sampling.cuh"
 #include "state.cuh"
-#include "types.cuh"
 #include <algorithm>
 #include <array>
 #include <concepts>
+#include <cstddef>
+#include <cuda/stream>
 #include <functional>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace pyro {
+    enum struct CarrierTime : unsigned char { Old, New, Interpolated, Midpoint };
+
     template <typename State, Integration integrator>
     struct FieldStage {
         using Domain = typename State::Domain;

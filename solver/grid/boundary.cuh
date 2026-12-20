@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_GRID_BOUNDARY_CUH
 #define PYRO_SOLVER_GRID_BOUNDARY_CUH
 #include "field.cuh"
+#include "grid.cuh"
 #include "types.cuh"
 #include <concepts>
 #include <cuda/cmath>
@@ -209,8 +210,40 @@ namespace pyro {
         }
 
     private:
-        unsigned constraint_mask(Axis axis, const BoundaryValues<T>& values, T& low, T& high) const;
-        bool reflection(Axis axis, Side side, bool on_grid, float distance, const BoundaryValues<T>& values, cuda::std::array<Affine, channels>& maps) const;
+        unsigned constraint_mask(Axis axis, const BoundaryValues<T>& values, T& low, T& high) const {
+            unsigned mask = 0;
+            auto lo       = cuda::std::bit_cast<cuda::std::array<float, channels>>(values.at(axis, Side::Low));
+            auto hi       = cuda::std::bit_cast<cuda::std::array<float, channels>>(values.at(axis, Side::High));
+            for (int c = 0; c < channels; ++c) {
+                const auto lower = conditions[c].at(axis, Side::Low);
+                const auto upper = conditions[c].at(axis, Side::High);
+                if (lower.prescribed()) {
+                    mask |= 1u << c;
+                    if (lower.kind == Condition::Robin) lo[c] /= lower.a;
+                }
+                if (upper.prescribed()) {
+                    mask |= 1u << (channels + c);
+                    if (upper.kind == Condition::Robin) hi[c] /= upper.a;
+                }
+            }
+            low  = cuda::std::bit_cast<T>(lo);
+            high = cuda::std::bit_cast<T>(hi);
+            return mask;
+        }
+
+        bool reflection(Axis axis, Side side, bool on_grid, float distance, const BoundaryValues<T>& values, cuda::std::array<Affine, channels>& maps) const {
+            const auto mode = extension.at(axis, side);
+            if (mode != Extension::Constrained && mode != Extension::Even && mode != Extension::Odd) return false;
+            const auto data = cuda::std::bit_cast<cuda::std::array<float, channels>>(values.at(axis, side));
+            for (int c = 0; c < channels; ++c) {
+                if (mode == Extension::Constrained) {
+                    const auto rule = conditions[c].at(axis, side);
+                    if (on_grid && rule.kind == Condition::Robin && rule.b != 0.f) return false;
+                    maps[c] = rule.affine(distance, data[c]);
+                } else maps[c] = {mode == Extension::Even ? 1.f : -1.f, 0.f};
+            }
+            return true;
+        }
 
         template <int dim, int first, bool ghost, typename View, typename Values>
         __device__ T extend(View field, int3 index, const Values& values) const {

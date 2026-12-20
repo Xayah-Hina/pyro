@@ -1,14 +1,15 @@
 #ifndef PYRO_SOLVER_FLUID_DIFFUSION_CUH
 #define PYRO_SOLVER_FLUID_DIFFUSION_CUH
 #include "flow_boundary.cuh"
+#include "solver/grid/boundary.cuh"
 #include "solver/grid/control_volume.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/grid/vector_field.cuh"
 #include "solver/numerics/linear/helmholtz.cuh"
 #include "solver/numerics/linear/krylov.cuh"
 #include "solver/numerics/types.cuh"
 #include "types.cuh"
-#include <algorithm>
 #include <array>
 #include <cmath>
 #include <concepts>
@@ -17,6 +18,8 @@
 #include <type_traits>
 
 namespace pyro {
+    enum struct DiffusionMethod : unsigned char { Explicit, BackwardEuler, CrankNicolson };
+
     struct DiffusionBoundary {
         BoundaryConditions conditions{};
         BoundaryValues<float> start{}, end{};

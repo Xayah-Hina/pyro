@@ -2,11 +2,16 @@
 #define PYRO_SOLVER_FLUID_FACE_PREDICTION_CUH
 #include "flow_boundary.cuh"
 #include "solver/core/block.cuh"
+#include "solver/grid/boundary.cuh"
+#include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/transfer.cuh"
+#include <cstddef>
 #include <cuda/launch>
+#include <cuda/stream>
 
 namespace pyro {
-    enum struct FacePrediction { Reconstruct, Incremental, Independent };
     enum struct FaceReconstruction { Reconstruct, Increment, Save, Restore };
 
     template <typename Cells, typename Faces>

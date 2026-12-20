@@ -3,13 +3,11 @@
 #include "execution.cuh"
 #include "solver/fluid/force.cuh"
 #include "solver/fluid/source.cuh"
-#include "solver/fluid/types.cuh"
 #include "state.cuh"
-#include "types.cuh"
 #include <algorithm>
 #include <concepts>
+#include <cstddef>
 #include <functional>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -51,18 +49,15 @@ namespace pyro {
 
         template <VelocitySourceMode mode, bool at_end = false, typename Source>
         void add_drive(Source source) {
-            if constexpr (mode == VelocitySourceMode::Target)
-                if (!at_end) {
-                    regular.emplace_back([this, source](const StageInput& stage, float dt, double t) {
-                        const auto term  = source(t);
-                        const auto apply = [&](auto& src, auto& dst) { Force::apply(dst.write_view(), dt, execution.stream, term.derivative(src.read_view())); };
-                        apply(state.velocity(stage.input_slot), state.velocity(stage.output_slot));
-                        if constexpr (State::has_auxiliary_faces)
-                            if (state.advances_faces()) apply(state.carrier(stage.input_slot), state.carrier(stage.output_slot));
-                    });
-                    return;
-                }
-            add<at_end>(source);
+            if constexpr (mode == VelocitySourceMode::Target && !at_end) {
+                regular.emplace_back([this, source](const StageInput& stage, float dt, double t) {
+                    const auto term  = sample(source, state.current, stage.input_slot, t);
+                    const auto apply = [&](auto& src, auto& dst) { Force::apply(dst.write_view(), dt, execution.stream, term.derivative(src.read_view())); };
+                    apply(state.velocity(stage.input_slot), state.velocity(stage.output_slot));
+                    if constexpr (State::has_auxiliary_faces)
+                        if (state.advances_faces()) apply(state.carrier(stage.input_slot), state.carrier(stage.output_slot));
+                });
+            } else add<at_end>(source);
         }
 
     private:

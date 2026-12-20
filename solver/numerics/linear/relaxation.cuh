@@ -1,7 +1,7 @@
 #ifndef PYRO_SOLVER_NUMERICS_LINEAR_RELAXATION_CUH
 #define PYRO_SOLVER_NUMERICS_LINEAR_RELAXATION_CUH
 #include "solver/core/block.cuh"
-#include "solver/numerics/types.cuh"
+#include "solver/grid/types.cuh"
 #include "system.cuh"
 #include <concepts>
 #include <cuda/cmath>
@@ -10,6 +10,7 @@
 #include <type_traits>
 
 namespace pyro {
+    enum struct RelaxationMethod : unsigned char { Jacobi, WeightedJacobi, RedBlackGaussSeidel, RedBlackSOR };
     enum struct SweepOrder : unsigned char { RedBlack, BlackRed };
     enum struct ColorMapping : unsigned char { CompactX, FullGrid };
 

@@ -2,15 +2,17 @@
 #define PYRO_SOLVER_FLUID_ADVECTION_CUH
 #include "flow_boundary.cuh"
 #include "solver/core/block.cuh"
+#include "solver/core/memory.cuh"
 #include "solver/grid/boundary.cuh"
 #include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
+#include "solver/grid/vector_field.cuh"
 #include "solver/numerics/sampling.cuh"
 #include "solver/numerics/transfer.cuh"
-#include "solver/numerics/types.cuh"
 #include "trajectory.cuh"
-#include "types.cuh"
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -24,6 +26,9 @@
 #include <type_traits>
 
 namespace pyro {
+    enum struct AdvectionMethod : unsigned char { SemiLagrangian, MacCormack, BFECC };
+    enum struct Limiter : unsigned char { None, Clamp, Revert };
+
     template <bool velocity>
     struct AdvectionBoundary : FlowBoundary {
         static constexpr bool transports_velocity = velocity;
@@ -356,20 +361,40 @@ namespace pyro {
         template <Axis axis, bool use_linear, typename Read, typename T, typename Rules>
         __device__ static T limit(Read src, float3 point, T candidate, const Rules& rules) {
             if constexpr (limiter == Limiter::None) return candidate;
-            else {
-                const auto field = [&] {
-                    if constexpr (requires { src.field; }) return src.field;
-                    else return src;
-                }();
-                constexpr bool linear  = use_linear || limiter == Limiter::Revert;
-                const auto bounds      = Sampler<Filter::Trilinear, true>::template neighborhood<linear, axis>(field, point, rules);
+            else if constexpr (requires { src.field; }) return limit<axis, use_linear>(src.field, point, candidate, rules);
+            else if constexpr (std::is_void_v<typename Read::Lattice>) {
+                if constexpr (std::same_as<T, float>) return limit<axis, use_linear>(FieldAxis<typename Read::FieldType::X, axis>::component(src), point, candidate, rules);
+                else return float3{limit<Axis::X, use_linear>(src.x, point, candidate.x, rules), limit<Axis::Y, use_linear>(src.y, point, candidate.y, rules), limit<Axis::Z, use_linear>(src.z, point, candidate.z, rules)};
+            } else {
+                constexpr auto n = Read::Lattice::active_box.extent;
+                const Sampler<Filter::Trilinear, true>::Stencil stencil{Read::Lattice::Domain::template grid_to_index<Read::Lattice::location>(point), n};
+                const bool interior    = stencil.interior(n);
                 constexpr int channels = sizeof(T) / sizeof(float);
                 constexpr int width    = field_channels<typename Read::FieldType>;
                 constexpr int first    = channels == width ? 0 : static_cast<int>(axis);
-                const auto low         = cuda::std::bit_cast<cuda::std::array<float, width>>(bounds.minimum);
-                const auto high        = cuda::std::bit_cast<cuda::std::array<float, width>>(bounds.maximum);
-                const auto base        = cuda::std::bit_cast<cuda::std::array<float, width>>(bounds.linear);
-                auto result            = cuda::std::bit_cast<cuda::std::array<float, channels>>(candidate);
+                cuda::std::array<float, width> low, high, base{};
+#pragma unroll
+                for (int c = 0; c < width; ++c) {
+                    low[c]  = FLT_MAX;
+                    high[c] = -FLT_MAX;
+                }
+                const auto read = [&](int3 index) {
+                    const auto value = interior ? src.load(index) : rules.template load<axis>(src, index, nullptr);
+                    const auto data  = cuda::std::bit_cast<cuda::std::array<float, width>>(value);
+#pragma unroll
+                    for (int c = 0; c < width; ++c) {
+                        low[c]  = fminf(low[c], data[c]);
+                        high[c] = fmaxf(high[c], data[c]);
+                    }
+                    return value;
+                };
+                if constexpr (use_linear || limiter == Limiter::Revert) base = cuda::std::bit_cast<cuda::std::array<float, width>>(stencil.evaluate(read));
+                else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) read({stencil.x.base + (i & 1), stencil.y.base + ((i >> 1) & 1), stencil.z.base + (i >> 2)});
+                }
+
+                auto result = cuda::std::bit_cast<cuda::std::array<float, channels>>(candidate);
 #pragma unroll
                 for (int c = 0; c < channels; ++c) {
                     const int i = first + c;

@@ -1,9 +1,11 @@
 #ifndef PYRO_SOLVER_NUMERICS_RECONSTRUCTION_CUH
 #define PYRO_SOLVER_NUMERICS_RECONSTRUCTION_CUH
-#include "types.cuh"
 #include <cuda_runtime.h>
 
 namespace pyro {
+    enum struct Reconstruction : unsigned char { Upwind, Central, Muscl, Ppm, Weno5JS, Weno5Z };
+    enum struct Slope : unsigned char { Unlimited, Minmod, Mc, VanLeer, Superbee };
+
     template <Reconstruction method, Slope limiter>
     struct ReconstructionScheme {
         __device__ static float slope(float a, float b) {

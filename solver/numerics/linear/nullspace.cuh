@@ -4,7 +4,8 @@
 #include "solver/grid/field.cuh"
 #include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
-#include <cfloat>
+#include "system.cuh"
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cub/block/block_reduce.cuh>
@@ -13,8 +14,6 @@
 #include <type_traits>
 
 namespace pyro {
-    __device__ inline bool incompatible_mode(double sum, double norm) { return fabs(sum) > 64. * FLT_EPSILON * norm; }
-
     namespace detail {
         template <typename View, typename Domain, bool writable>
         concept MeanCell = FieldView<View, writable> && std::same_as<typename View::FieldType::Domain, Domain> && std::same_as<typename View::FieldType::Value, float> && (View::FieldType::location == Location::Cell);
@@ -57,7 +56,7 @@ namespace pyro {
             }
             __device__ void finish(Moments sum, T& mean) const {
                 mean    = sum.total / T(count);
-                *status = incompatible_mode(sum.total, sum.norm) ? SolveStatus::IncompatibleRhs : SolveStatus::Success;
+                *status = detail::incompatible_mode(sum.total, sum.norm) ? SolveStatus::IncompatibleRhs : SolveStatus::Success;
             }
         };
 

@@ -36,7 +36,6 @@ add_library(pyro_solver STATIC
         solver/grid/vector_field.cuh
         solver/grid/control_volume.cuh
         solver/grid/boundary.cuh
-        solver/grid/boundary.cu
 
         solver/numerics/types.cuh
         solver/numerics/sampling.cuh
@@ -50,7 +49,6 @@ add_library(pyro_solver STATIC
         solver/numerics/linear/helmholtz.cuh
         solver/numerics/linear/nullspace.cuh
         solver/numerics/linear/relaxation.cuh
-        solver/numerics/linear/intergrid.cuh
         solver/numerics/linear/multigrid.cuh
         solver/numerics/linear/krylov.cuh
 
@@ -63,11 +61,9 @@ add_library(pyro_solver STATIC
         solver/fluid/face_prediction.cuh
         solver/fluid/projection.cuh
         solver/fluid/diffusion.cuh
-        solver/fluid/source_region.cuh
         solver/fluid/source.cuh
         solver/fluid/force.cuh
 
-        solver/step/types.cuh
         solver/step/state.cuh
         solver/step/execution.cuh
         solver/step/adaptive_step.cuh

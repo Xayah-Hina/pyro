@@ -1,12 +1,10 @@
 #ifndef PYRO_SOLVER_STEP_STATE_CUH
 #define PYRO_SOLVER_STEP_STATE_CUH
-#include "solver/fluid/face_prediction.cuh"
 #include "solver/fluid/flow_boundary.cuh"
 #include "solver/fluid/integration.cuh"
-#include "solver/fluid/trajectory.cuh"
 #include "solver/fluid/types.cuh"
+#include "solver/grid/boundary.cuh"
 #include "solver/grid/types.cuh"
-#include "solver/grid/vector_field.cuh"
 #include <concepts>
 #include <cuda/memory_pool>
 #include <cuda/stream>
@@ -14,6 +12,9 @@
 #include <type_traits>
 
 namespace pyro {
+    enum struct Splitting : unsigned char { Lie, Strang };
+    enum struct FacePrediction { Reconstruct, Incremental, Independent };
+
     struct StepTime {
         double start;
         float dt;

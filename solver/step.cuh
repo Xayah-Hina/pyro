@@ -1,17 +1,24 @@
 #ifndef PYRO_SOLVER_STEP_CUH
 #define PYRO_SOLVER_STEP_CUH
+#include "fluid/flow_boundary.cuh"
+#include "fluid/integration.cuh"
 #include "fluid/types.cuh"
+#include "grid/boundary.cuh"
+#include "numerics/types.cuh"
 #include "step/adaptive_step.cuh"
 #include "step/execution.cuh"
 #include "step/field_stage.cuh"
 #include "step/force_stage.cuh"
 #include "step/pressure_stage.cuh"
 #include "step/state.cuh"
-#include "step/types.cuh"
 #include "step/velocity_stage.cuh"
 #include <algorithm>
 #include <concepts>
+#include <cstddef>
 #include <cuda/buffer>
+#include <cuda/memory_pool>
+#include <cuda/stream>
+#include <optional>
 
 namespace pyro {
     template <typename State, Integration method, typename Pressure>

@@ -1,8 +1,7 @@
 #ifndef PYRO_SOLVER_NUMERICS_LINEAR_KRYLOV_CUH
 #define PYRO_SOLVER_NUMERICS_LINEAR_KRYLOV_CUH
-#include "nullspace.cuh"
+#include "solver/core/reduction.cuh"
 #include "solver/grid/control_volume.cuh"
-#include "solver/grid/types.cuh"
 #include "solver/numerics/types.cuh"
 #include "system.cuh"
 #include <algorithm>
@@ -214,7 +213,7 @@ namespace pyro {
                 s.status = status;
                 *status  = SolveStatus::Success;
                 if constexpr (projected) {
-                    if (incompatible_mode(sum.rhs, sum.norm)) *status = SolveStatus::IncompatibleRhs;
+                    if (detail::incompatible_mode(sum.rhs, sum.norm)) *status = SolveStatus::IncompatibleRhs;
                     if constexpr (Precondition::multigrid) s.prepare(T(sum.residual.high) - T(sum.residual.low), sum.residual.sum / T(count));
                     else s.residual_mean = sum.residual.sum / T(count);
                 } else if constexpr (Precondition::multigrid) s.prepare(sum.squared, T(0));

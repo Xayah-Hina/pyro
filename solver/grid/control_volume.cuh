@@ -1,6 +1,8 @@
 #ifndef PYRO_SOLVER_GRID_CONTROL_VOLUME_CUH
 #define PYRO_SOLVER_GRID_CONTROL_VOLUME_CUH
 #include "field.cuh"
+#include "grid.cuh"
+#include "solver/core/memory.cuh"
 #include "types.cuh"
 #include <cstddef>
 #include <cuda/cmath>

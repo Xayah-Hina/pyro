@@ -1,10 +1,16 @@
 #ifndef PYRO_SOLVER_STEP_PRESSURE_STAGE_CUH
 #define PYRO_SOLVER_STEP_PRESSURE_STAGE_CUH
 #include "execution.cuh"
+#include "solver/fluid/flow_boundary.cuh"
 #include "solver/fluid/projection.cuh"
+#include "solver/grid/boundary.cuh"
 #include "solver/numerics/linear/krylov.cuh"
 #include "solver/numerics/linear/multigrid.cuh"
+#include "solver/numerics/linear/relaxation.cuh"
+#include "solver/numerics/types.cuh"
 #include "state.cuh"
+#include <cstddef>
+#include <cuda/cmath>
 #include <optional>
 #include <type_traits>
 

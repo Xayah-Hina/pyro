@@ -1,10 +1,16 @@
 #include "cuda_volume.cuh"
 #include "solver/core/block.cuh"
+#include "solver/core/memory.cuh"
+#include "solver/grid/types.cuh"
 #include "solver/numerics/transfer.cuh"
+#include "solver/simulation.cuh"
+#include <concepts>
+#include <cstddef>
 #include <cuda/launch>
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <stdexcept>
+#include <utility>
 
 namespace pyro::app {
     namespace {
@@ -13,7 +19,7 @@ namespace pyro::app {
         }
 
         template <Location site, typename Format, bool array>
-        __global__ void convert_volume(Block3D::Config config, FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
+        __global__ void convert_volume(Block3D::Config config, OutputFieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
             const int3 p = cuda::gpu_thread.index_as<int>(cuda::grid, config);
             if (!Block3D::contains(p, extent)) return;
             const float value = Transfer<2>::stencil<site, Location::Cell>(p, [&](int3 q) {
@@ -32,7 +38,7 @@ namespace pyro::app {
         }
 
         template <Location site, typename Format, bool array>
-        void launch(cuda::stream_ref stream, FieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
+        void launch(cuda::stream_ref stream, OutputFieldView field, cudaSurfaceObject_t output, int3 extent, unsigned channel) {
             cuda::launch(stream, Block3D::config(extent), convert_volume<site, Format, array>, field, output, extent, channel);
         }
     }
@@ -44,7 +50,7 @@ namespace pyro::app {
         if (memory) cudaDestroyExternalMemory(memory);
     }
 
-    void CudaVolume::bind(void* memory_handle, void* semaphore_handle, std::uint64_t bytes, std::array<int, 3> resolution, FieldView source, unsigned channel, cuda::device_ref gpu, bool profile) {
+    void CudaVolume::bind(void* memory_handle, void* semaphore_handle, std::uint64_t bytes, std::array<int, 3> resolution, OutputFieldView source, unsigned channel, cuda::device_ref gpu, bool profile) {
         this->channel     = channel;
         const auto select = [&]<typename Format, bool array>() {
             static constexpr auto kernels = []<std::size_t... i>(std::index_sequence<i...>) { return std::array{&launch<static_cast<Location>(i), Format, array>...}; }(std::make_index_sequence<8>{});
@@ -86,7 +92,7 @@ namespace pyro::app {
         check(cudaCreateSurfaceObject(&surface, &view));
     }
 
-    void CudaVolume::publish(cuda::stream_ref stream, FieldView field, std::uint64_t released) const {
+    void CudaVolume::publish(cuda::stream_ref stream, OutputFieldView field, std::uint64_t released) const {
         cudaExternalSemaphoreWaitParams wait{};
         wait.params.fence.value = released;
         check(cudaWaitExternalSemaphoresAsync(&semaphore, &wait, 1, stream.get()));

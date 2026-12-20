@@ -1,6 +1,8 @@
 #ifndef PYRO_SOLVER_FLUID_FLOW_BOUNDARY_CUH
 #define PYRO_SOLVER_FLUID_FLOW_BOUNDARY_CUH
 #include "solver/grid/boundary.cuh"
+#include "solver/grid/field.cuh"
+#include "solver/grid/grid.cuh"
 #include "solver/grid/types.cuh"
 #include "types.cuh"
 #include <array>
@@ -51,6 +53,13 @@ namespace pyro {
             for (int i = 0; i < static_cast<int>(a.size()); ++i) result[i] = time == 1.f ? b[i] : fmaf(time, b[i] - a[i], a[i]);
             return cuda::std::bit_cast<T>(result);
         }
+    };
+
+    template <typename Read>
+    struct CellCarrier {
+        using FieldType = typename Read::FieldType;
+        Read velocity;
+        BoundaryValues<float> normal;
     };
 
     namespace detail {

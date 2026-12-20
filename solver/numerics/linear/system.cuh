@@ -1,7 +1,10 @@
 #ifndef PYRO_SOLVER_NUMERICS_LINEAR_SYSTEM_CUH
 #define PYRO_SOLVER_NUMERICS_LINEAR_SYSTEM_CUH
+#include "solver/core/memory.cuh"
 #include "solver/grid/field.cuh"
 #include "solver/grid/types.cuh"
+#include <cfloat>
+#include <cmath>
 #include <concepts>
 
 namespace pyro::detail {
@@ -13,6 +16,8 @@ namespace pyro::detail {
         { field.read_view() } -> LinearVector<typename Matrix::Domain, Matrix::site, false>;
         { field.write_view() } -> LinearVector<typename Matrix::Domain, Matrix::site, true>;
     };
+
+    __device__ inline bool incompatible_mode(double sum, double norm) { return fabs(sum) > 64. * FLT_EPSILON * norm; }
 
     template <typename Read, typename T>
     struct MeanFreeRhs {

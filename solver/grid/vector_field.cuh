@@ -1,6 +1,7 @@
 #ifndef PYRO_SOLVER_GRID_VECTOR_FIELD_CUH
 #define PYRO_SOLVER_GRID_VECTOR_FIELD_CUH
 #include "field.cuh"
+#include "grid.cuh"
 #include "types.cuh"
 #include <algorithm>
 #include <concepts>
