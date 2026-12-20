@@ -20,9 +20,9 @@ namespace pyro {
         std::uint64_t step{};
         int stage{}, field{}, component{};
 
-        __device__ bool record(SolveStatus result, StepOperation op, std::uint64_t number, int level, int index, int axis) {
+        __device__ bool record(SolveStatus result, StepOperation op, std::uint64_t step_number, int stage_index, int field_id, int component_index) {
             if (result == SolveStatus::Success) return false;
-            if (status == SolveStatus::Success) *this = {result, op, number, level, index, axis};
+            if (status == SolveStatus::Success) *this = {result, op, step_number, stage_index, field_id, component_index};
             return true;
         }
 
@@ -35,9 +35,9 @@ namespace pyro {
     };
 
     namespace detail {
-        static __global__ void record_diffusion(ExecutionStatus* first, const SolveStatus* results, int count, StepOperation op, std::uint64_t step, int stage, int field) {
+        static __global__ void record_diffusion(ExecutionStatus* first, const SolveStatus* results, int count, StepOperation op, std::uint64_t step_number, int stage_index, int field_id) {
             for (int i = 0; i < count; ++i)
-                if (first->record(results[i], op, step, stage, field, i)) return;
+                if (first->record(results[i], op, step_number, stage_index, field_id, i)) return;
         }
 
         struct StepStatus {
@@ -73,9 +73,9 @@ namespace pyro {
             cuda::fill_bytes(stream, failures, 0);
         }
 
-        void record_diffusion(StepOperation operation, int stage, int field) {
+        void record_diffusion(StepOperation operation, int stage_index, int field_id) {
             const int count = operation == StepOperation::Diffusion ? 1 : 3;
-            cuda::launch(stream, cuda::distribute<1>(1), detail::record_diffusion, failures.data(), results.data(), count, operation, submitted + 1, stage, field);
+            cuda::launch(stream, cuda::distribute<1>(1), detail::record_diffusion, failures.data(), results.data(), count, operation, submitted + 1, stage_index, field_id);
         }
 
         void check() {

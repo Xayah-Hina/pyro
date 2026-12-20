@@ -68,8 +68,8 @@ namespace pyro {
 
     namespace detail {
         template <typename Slots>
-        auto transport_input(const Slots& fields, int current, int stage) {
-            const int slot = StageField<Slots> && stage != split_slot ? stage : current;
+        auto transport_input(const Slots& fields, int current, int input_slot) {
+            const int slot = StageField<Slots> && input_slot != split_slot ? input_slot : current;
             if constexpr (ManagedField<Slots>)
                 if (slot == current && fields.split) return fields.split->read_view();
             return fields[slot].read_view();

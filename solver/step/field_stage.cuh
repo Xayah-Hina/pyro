@@ -95,12 +95,12 @@ namespace pyro {
             for (const auto& action : updates) action(next, time, execution.stream);
         }
 
-        template <typename Op, typename Trace, CarrierTime carrier, Filter filter = Filter::Trilinear, ManagedField Slots>
+        template <typename Op, typename Trace, CarrierTime carrier_time, Filter velocity_filter = Filter::Trilinear, ManagedField Slots>
         void use_advection(Slots& fields) {
-            use_advection<Op, Trace, carrier, filter>(fields, fields.exterior);
+            use_advection<Op, Trace, carrier_time, velocity_filter>(fields, fields.exterior);
         }
 
-        template <typename Op, typename Trace, CarrierTime carrier, Filter filter = Filter::Trilinear, typename Slots, typename Values, typename... Textures>
+        template <typename Op, typename Trace, CarrierTime carrier_time, Filter velocity_filter = Filter::Trilinear, typename Slots, typename Values, typename... Textures>
         void use_advection(Slots& fields, Values& exterior, const Textures&... textures) {
             const auto views     = bind_views(fields, textures...);
             using F              = typename decltype(views(0, true).first)::FieldType;
@@ -111,25 +111,25 @@ namespace pyro {
                 const auto source = views(n, true);
                 prepare_texture(source);
                 const auto dst = views(1 - n, false).second;
-                with_carrier<carrier>([&](auto... frames) {
+                with_carrier<carrier_time>([&](auto... frames) {
                     if constexpr (Op::corrected) {
                         typename Op::template Workspace<F, F, reuse> work(scratch);
-                        Op::template apply<Trace, filter>(source.first, dst, frames..., boundary, exterior, work, time.dt, execution.stream);
-                    } else Op::template apply<Trace, filter>(source.first, dst, frames..., boundary, exterior, time.dt, execution.stream);
+                        Op::template apply<Trace, velocity_filter>(source.first, dst, frames..., boundary, exterior, work, time.dt, execution.stream);
+                    } else Op::template apply<Trace, velocity_filter>(source.first, dst, frames..., boundary, exterior, time.dt, execution.stream);
                 });
             });
         }
 
-        template <Location site, typename Trace, CarrierTime carrier, Filter filter = Filter::Trilinear>
+        template <Location site, typename Trace, CarrierTime carrier_time, Filter velocity_filter = Filter::Trilinear>
             requires std::same_as<typename Trace::Domain, Domain>
         MapGroup<site> add_map_group() {
             auto& group = groups.emplace_back();
             group.trace = [](FieldStage& stage, float dt, bool forward) {
-                stage.template with_carrier<carrier>([&](auto... frames) {
+                stage.template with_carrier<carrier_time>([&](auto... frames) {
                     auto& execution = stage.execution;
                     auto* base      = execution.scratch.data();
-                    Trace::template map<TraceDirection::Backward, filter>(frames..., MapGroup<site>::template view<true>(base), stage.boundary, dt, execution.stream);
-                    if (forward) Trace::template map<TraceDirection::Forward, filter>(frames..., MapGroup<site>::template view<true>(base + MapGroup<site>::byte_count), stage.boundary, dt, execution.stream);
+                    Trace::template map<TraceDirection::Backward, velocity_filter>(frames..., MapGroup<site>::template view<true>(base), stage.boundary, dt, execution.stream);
+                    if (forward) Trace::template map<TraceDirection::Forward, velocity_filter>(frames..., MapGroup<site>::template view<true>(base + MapGroup<site>::byte_count), stage.boundary, dt, execution.stream);
                 });
             };
             return {groups.size() - 1};
@@ -161,17 +161,17 @@ namespace pyro {
             });
         }
 
-        template <typename Op, Integration method, CarrierTime carrier, typename Slots>
+        template <typename Op, Integration flux_integrator, CarrierTime carrier_time, typename Slots>
             requires (State::Carrier::vector_layout == VectorLayout::MAC)
         void use_flux(Slots& fields, auto& exterior) {
             cell_flux = true;
             static_assert(std::remove_reference_t<decltype(fields[0])>::location == Location::Cell);
-            static_assert(carrier != CarrierTime::Interpolated && !StageField<Slots>);
-            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<std::remove_reference_t<decltype(fields[0])>, method>::byte_count);
+            static_assert(carrier_time != CarrierTime::Interpolated && !StageField<Slots>);
+            workspace_bytes = std::max(workspace_bytes, Op::template Workspace<std::remove_reference_t<decltype(fields[0])>, flux_integrator>::byte_count);
             transports.emplace_back([this, &fields, &exterior](StepTime time, std::byte* scratch) {
                 const int n   = state.current;
                 const auto bc = [&](float fraction) { return FluxBoundary::at(exterior, boundary.walls, fraction); };
-                with_carrier<carrier>([&](auto frame) { Op::template advance<method>(detail::transport_input(fields, n, n), fields[1 - n].write_view(), frame, time.dt, scratch, execution.stream, bc); });
+                with_carrier<carrier_time>([&](auto frame) { Op::template advance<flux_integrator>(detail::transport_input(fields, n, n), fields[1 - n].write_view(), frame, time.dt, scratch, execution.stream, bc); });
             });
         }
 
@@ -228,13 +228,13 @@ namespace pyro {
         }
 
         template <Splitting splitting, typename Slots, typename Source>
-        void use_diffusion(unsigned id, Slots& fields, Source source, int iterations) {
+        void use_diffusion(unsigned field_id, Slots& fields, Source source, int iterations) {
             using Op        = std::remove_cvref_t<decltype(source(StepTime{}))>;
             using F         = std::remove_reference_t<decltype(fields[0])>;
             workspace_bytes = std::max(workspace_bytes, Op::template Workspace<F>::byte_count);
             if constexpr (splitting == Splitting::Strang) fields.split.emplace(execution.stream, execution.pool);
             if constexpr (!Op::implicit) split_rates.emplace_back([source](double t) { return source(StepTime{t, 0.f}).template explicit_rate<F>(); });
-            const auto diffuse = [this, &fields, source, iterations, id](StepTime time, bool before) {
+            const auto diffuse = [this, &fields, source, iterations, field_id](StepTime time, bool before) {
                 const int n   = state.current;
                 auto* status  = execution.results.data();
                 const auto op = source(time);
@@ -242,7 +242,7 @@ namespace pyro {
                     if (before) op.apply(fields[n].read_view(), fields.split->write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, iterations, status, 0.f, .5f);
                     else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), .5f * time.dt, execution.scratch.data(), execution.stream, iterations, status, .5f, 1.f);
                 } else op.apply(fields[1 - n].read_view(), fields[1 - n].write_view(), time.dt, execution.scratch.data(), execution.stream, iterations, status, 0.f, 1.f);
-                if constexpr (Op::implicit) execution.record_diffusion(StepOperation::Diffusion, before ? -1 : StageCoefficients::count(integrator), id);
+                if constexpr (Op::implicit) execution.record_diffusion(StepOperation::Diffusion, before ? -1 : StageCoefficients::count(integrator), field_id);
             };
             if constexpr (splitting == Splitting::Strang) before.emplace_back([diffuse](StepTime time) { diffuse(time, true); });
             after.emplace_back([diffuse](StepTime time) { diffuse(time, false); });
@@ -301,14 +301,14 @@ namespace pyro {
             }
         }
 
-        template <CarrierTime time, typename Launch>
+        template <CarrierTime carrier_time, typename Launch>
         void with_carrier(const Launch& launch) {
             const int n = state.current;
-            if constexpr (time == CarrierTime::Midpoint) {
+            if constexpr (carrier_time == CarrierTime::Midpoint) {
                 static_assert(integrator == Integration::Midpoint);
                 launch(state.trace_velocity(detail::intermediate_slot));
-            } else if constexpr (time == CarrierTime::Old) launch(state.trace_velocity(n));
-            else if constexpr (time == CarrierTime::New) launch(state.trace_velocity(1 - n));
+            } else if constexpr (carrier_time == CarrierTime::Old) launch(state.trace_velocity(n));
+            else if constexpr (carrier_time == CarrierTime::New) launch(state.trace_velocity(1 - n));
             else launch(state.trace_velocity(n), state.trace_velocity(1 - n));
         }
     };

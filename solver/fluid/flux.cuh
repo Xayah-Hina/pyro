@@ -77,14 +77,14 @@ namespace pyro {
     struct Flux {
         static constexpr auto limiting = limit;
 
-        template <typename Lattice, Integration method = Integration::Euler>
+        template <typename Lattice, Integration integrator = Integration::Euler>
         struct Workspace {
             static constexpr auto x                 = Interface<Lattice, Axis::X>::bytes;
             static constexpr auto y                 = Interface<Lattice, Axis::Y>::bytes;
             static constexpr auto z                 = Interface<Lattice, Axis::Z>::bytes;
             static constexpr std::size_t flux_bytes = storage == FluxStorage::Stored ? x + y + z : 0;
             static constexpr std::size_t alignment  = alignof(float2);
-            static constexpr std::size_t temporary  = method == Integration::Euler ? 0 : ControlVolume<Lattice>::bytes;
+            static constexpr std::size_t temporary  = integrator == Integration::Euler ? 0 : ControlVolume<Lattice>::bytes;
             static constexpr std::size_t byte_count = temporary + flux_bytes + (limit == FluxLimit::None ? 0 : 2 * ControlVolume<Lattice>::bytes);
 
             std::byte* data;
@@ -244,22 +244,22 @@ namespace pyro {
             ControlVolume<typename Read::Lattice>::template launch<Update>(stream, op, initial, dst, stage, dt);
         }
 
-        template <Integration method, typename Read, typename Write, typename Faces>
+        template <Integration integrator, typename Read, typename Write, typename Faces>
         static void advance(Read src, Write dst, Faces faces, float dt, std::byte* scratch, cuda::stream_ref stream, const auto& boundary) {
-            static_assert(limit == FluxLimit::None || method != Integration::Midpoint);
-            constexpr int count = StageCoefficients::count(method);
+            static_assert(limit == FluxLimit::None || integrator != Integration::Midpoint);
+            constexpr int count = StageCoefficients::count(integrator);
             const auto bc       = [&](int index) {
                 if constexpr (std::same_as<std::remove_cvref_t<decltype(boundary)>, FluxBoundary>) return boundary;
-                else return boundary(StageCoefficients::at(method, index).input_fraction);
+                else return boundary(StageCoefficients::at(integrator, index).input_fraction);
             };
-            if constexpr (count == 1) apply(src, src, dst, faces, StageCoefficients::at(method, 0), dt, scratch, stream, bc(0), 0.f);
+            if constexpr (count == 1) apply(src, src, dst, faces, StageCoefficients::at(integrator, 0), dt, scratch, stream, bc(0), 0.f);
             else {
                 typename ControlVolume<typename Read::Lattice>::Scalar::WriteView temp{{reinterpret_cast<float*>(scratch)}};
-                auto* work = scratch + Workspace<typename Read::Lattice, method>::temporary;
-                if constexpr (count == 3) apply(src, src, dst, faces, StageCoefficients::at(method, 0), dt, work, stream, bc(0), 0.f);
-                if constexpr (count == 3) apply(src, dst, temp, faces, StageCoefficients::at(method, 1), dt, work, stream, bc(1), 0.f);
-                else apply(src, src, temp, faces, StageCoefficients::at(method, 0), dt, work, stream, bc(0), 0.f);
-                apply(src, temp, dst, faces, StageCoefficients::at(method, count - 1), dt, work, stream, bc(count - 1), 0.f);
+                auto* work = scratch + Workspace<typename Read::Lattice, integrator>::temporary;
+                if constexpr (count == 3) apply(src, src, dst, faces, StageCoefficients::at(integrator, 0), dt, work, stream, bc(0), 0.f);
+                if constexpr (count == 3) apply(src, dst, temp, faces, StageCoefficients::at(integrator, 1), dt, work, stream, bc(1), 0.f);
+                else apply(src, src, temp, faces, StageCoefficients::at(integrator, 0), dt, work, stream, bc(0), 0.f);
+                apply(src, temp, dst, faces, StageCoefficients::at(integrator, count - 1), dt, work, stream, bc(count - 1), 0.f);
             }
         }
     };

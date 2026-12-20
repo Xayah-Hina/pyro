@@ -44,7 +44,7 @@ namespace pyro {
 
         template <typename... Slots>
         static auto buoyancy(auto lift, const Slots&... fields) {
-            return [lift, &fields...](int current, int input, double t) { return sample(lift, current, input, t).bind(detail::transport_input(fields, current, input)...); };
+            return [lift, &fields...](int current, int input_slot, double t) { return sample(lift, current, input_slot, t).bind(detail::transport_input(fields, current, input_slot)...); };
         }
 
         template <VelocitySourceMode mode, bool at_end = false, typename Source>
@@ -64,8 +64,8 @@ namespace pyro {
         std::vector<std::function<void(const StageInput&, float, double)>> regular, final;
 
         template <typename Term>
-        static auto sample(const Term& term, int current, int input, double t) {
-            if constexpr (std::invocable<const Term&, int, int, double>) return term(current, input, t);
+        static auto sample(const Term& term, int current, int input_slot, double t) {
+            if constexpr (std::invocable<const Term&, int, int, double>) return term(current, input_slot, t);
             else if constexpr (std::invocable<const Term&, double>) return term(t);
             else return term;
         }

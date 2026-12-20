@@ -21,16 +21,16 @@
 #include <optional>
 
 namespace pyro {
-    template <typename State, Integration method, typename Pressure>
+    template <typename State, Integration integrator, typename Pressure>
     struct Step {
         static constexpr auto arrangement = State::arrangement;
         using Domain                      = typename State::Domain;
 
         State& state;
         StepExecution execution;
-        VelocityStage<State, method> velocity;
+        VelocityStage<State, integrator> velocity;
         ForceStage<State> forces;
-        FieldStage<State, method> fields;
+        FieldStage<State, integrator> fields;
         PressureStage<State, Pressure> pressure;
 
         template <typename... Coefficients>
@@ -68,11 +68,11 @@ namespace pyro {
 
         template <typename Boundary, typename Target>
         void advance(StepTime time, const Boundary& boundary, Target target) {
-            constexpr int count = StageCoefficients::count(method);
+            constexpr int count = StageCoefficients::count(integrator);
             const int current   = state.current;
             const int next      = 1 - current;
             const bool strang   = velocity.split == Splitting::Strang;
-            const int base      = strang ? detail::split_slot : current;
+            const int base_slot = strang ? detail::split_slot : current;
 
             const auto values = [&](float fraction) {
                 if constexpr (std::same_as<Boundary, BoundaryValues<float>>) return boundary;
@@ -83,7 +83,7 @@ namespace pyro {
                 velocity.end_values   = values(1.f);
             }
             if (strang) {
-                const StageInput before{time, {}, -1, current, current, base, false};
+                const StageInput before{time, {}, -1, current, current, base_slot, false};
                 velocity.diffuse_before(time);
                 const auto half = values(.5f);
                 velocity.prepare_projection(before, half);
@@ -92,10 +92,10 @@ namespace pyro {
             fields.sample(time);
             fields.diffuse_before(time);
 
-            int input = base;
+            int input_slot = base_slot;
             for (int i = 0; i < count; ++i) {
-                const int output = (count - i) % 2 == 1 ? next : detail::intermediate_slot;
-                const StageInput stage{time, StageCoefficients::at(method, i), i, base, input, output, i + 1 == count};
+                const int output_slot = (count - i) % 2 == 1 ? next : detail::intermediate_slot;
+                const StageInput stage{time, StageCoefficients::at(integrator, i), i, base_slot, input_slot, output_slot, i + 1 == count};
 
                 velocity.predict(stage);
                 if (velocity.stage_viscosity()) velocity.accumulate_viscosity(stage);
@@ -103,15 +103,15 @@ namespace pyro {
                 if (stage.last) forces.apply_final(stage);
                 fields.advance_coupled(stage);
 
-                if (stage.last && velocity.split == Splitting::Lie) velocity.diffuse_after(output, i, time);
+                if (stage.last && velocity.split == Splitting::Lie) velocity.diffuse_after(output_slot, i, time);
                 const auto output_values = values(stage.scheme.output_fraction);
                 velocity.prepare_projection(stage, output_values);
                 pressure.project(state, stage, output_values, target);
-                input = output;
+                input_slot = output_slot;
             }
 
             if (strang) {
-                const StageInput after{time, {}, count, base, next, next, true};
+                const StageInput after{time, {}, count, base_slot, next, next, true};
                 velocity.diffuse_after(next, count, time);
                 velocity.prepare_projection(after, velocity.end_values);
                 pressure.project(state, after, velocity.end_values, target);
